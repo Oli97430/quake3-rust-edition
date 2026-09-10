@@ -315,7 +315,13 @@ pub struct App {
     /// Rig partagé pour tous les bots (3 meshes lower/upper/head, connectés
     /// via `tag_torso` et `tag_head` — la convention Q3 pour les player
     /// models). Lazy-chargé au premier `addbot`.
-    bot_rig: Option<PlayerRig>,
+    ///
+    /// **v0.10.4** : TOUS les player models complets de pak0 (sarge,
+    /// visor, bones, xaero, keel…) au lieu d'un seul rig partagé. Chaque
+    /// bot en choisit un via `BotDriver::rig_idx` → les adversaires ont
+    /// enfin des silhouettes, textures et skins distincts. Vide = aucun
+    /// rig trouvé (fallback beam).
+    bot_rigs: Vec<PlayerRig>,
     /// Remote players **interpolés** — état rendu à la frame courante,
     /// dérivé de `remote_interp` à chaque tick d'affichage. Reconstruit
     /// chaque frame (pas chaque snapshot) pour que le mouvement soit
@@ -2526,9 +2532,13 @@ struct PlayerRig {
 
 /// Pilote d'un bot : IA (`Bot`) + corps (`PlayerMove`) + couleur de MD3.
 ///
-/// Le rig visuel est partagé via `App::bot_rig`, il n'est donc pas dupliqué ici.
+/// Les rigs visuels vivent dans `App::bot_rigs` ; `rig_idx` sélectionne
+/// celui de ce bot, il n'est donc pas dupliqué ici.
 struct BotDriver {
     bot: Bot,
+    /// Index dans `App::bot_rigs` (modulo la longueur) — quel player
+    /// model Q3 (sarge / visor / bones…) ce bot utilise.
+    rig_idx: usize,
     body: PlayerMove,
     /// Teinte RGBA appliquée au MD3 pour distinguer visuellement les bots.
     tint: [f32; 4],
@@ -2639,12 +2649,17 @@ struct BotDriver {
     /// Idem pour upper (TORSO_*).
     upper_anim_start: usize,
     upper_anim_started_at: f32,
-    /// **Animation crossfade** (v0.9.6) — quand une anim change, on blend
-    /// progressivement de l'ancienne vers la nouvelle sur `CROSSFADE_SEC`.
-    /// `prev_lower/upper` stocke la range précédente et sa phase.
-    prev_lower_range_start: usize,
+    /// **Animation crossfade** (v0.9.6, réellement appliqué v0.10.4) —
+    /// quand une anim change, on blend progressivement de l'ancienne pose
+    /// vers la nouvelle sur `CROSSFADE_SEC`.  `cur_*` = range jouée
+    /// actuellement, `prev_*` = range précédente (re-samplée à sa phase
+    /// continuée pendant le fondu) et `prev_*_phase_at_switch` = sa phase
+    /// à l'instant du changement.
+    cur_lower_range: Option<AnimRange>,
+    prev_lower_range: Option<AnimRange>,
     prev_lower_phase_at_switch: f32,
-    prev_upper_range_start: usize,
+    cur_upper_range: Option<AnimRange>,
+    prev_upper_range: Option<AnimRange>,
     prev_upper_phase_at_switch: f32,
     lower_crossfade_until: f32,
     upper_crossfade_until: f32,
@@ -3729,7 +3744,7 @@ impl App {
             },
             next_empty_click_at: 0.0,
             bots: Vec::new(),
-            bot_rig: None,
+            bot_rigs: Vec::new(),
             remote_players: Vec::new(),
             remote_interp: HashMap::new(),
             remote_projectiles: HashMap::new(),
@@ -8537,11 +8552,15 @@ impl App {
     /// d'une snapshot serveur si on voit un remote player et que le rig
     /// n'est pas encore prêt.
     fn ensure_player_rig_loaded(&mut self) {
-        if self.bot_rig.is_some() {
+        if !self.bot_rigs.is_empty() {
             return;
         }
+        // Tous les player models complets de pak0 (23). `bones` manquait
+        // à l'ancienne liste. Chaque rig qui charge est CONSERVÉ (plus de
+        // `break` au premier) pour que les bots aient des looks distincts.
         const PLAYER_CANDIDATES: &[&str] = &[
             "models/players/sarge",
+            "models/players/bones",
             "models/players/visor",
             "models/players/doom",
             "models/players/major",
@@ -8592,11 +8611,11 @@ impl App {
                         hashbrown::HashMap::new()
                     }
                 };
-                self.bot_rig = Some(PlayerRig { lower: l, upper: u, head: h, anims });
-                break;
+                self.bot_rigs.push(PlayerRig { lower: l, upper: u, head: h, anims });
             }
         }
-        if self.bot_rig.is_none() {
+        info!("player rigs: {} modèle(s) chargé(s)", self.bot_rigs.len());
+        if self.bot_rigs.is_empty() {
             // Aucun model joueur trouvé. Liste ce qui EXISTE dans le
             // VFS sous `models/players/` pour orienter le diagnostic
             // (un nom de model non standard, un chemin légèrement
@@ -8655,9 +8674,9 @@ impl App {
         // continue quand même : la logique IA + collisions + score
         // tourne sans rig, et le rendu utilise un fallback beam
         // vertical (cf. queue_bots None branch).
-        if self.bot_rig.is_none() {
+        if self.bot_rigs.is_empty() {
             self.ensure_player_rig_loaded();
-            if self.bot_rig.is_none() {
+            if self.bot_rigs.is_empty() {
                 warn!(
                     "addbot: '{name}' spawné SANS rig MD3 (asset manquant) — \
                      rendu fallback beam, gameplay normal"
@@ -8738,6 +8757,9 @@ impl App {
         );
         self.bots.push(BotDriver {
             bot,
+            // Un player model différent par bot (round-robin sur les rigs
+            // chargés) — fini les clones de Sarge.
+            rig_idx: idx,
             body,
             tint,
             wp_cursor: 0,
@@ -8769,9 +8791,11 @@ impl App {
             lower_anim_started_at: 0.0,
             upper_anim_start: usize::MAX,
             upper_anim_started_at: 0.0,
-            prev_lower_range_start: usize::MAX,
+            cur_lower_range: None,
+            prev_lower_range: None,
             prev_lower_phase_at_switch: 0.0,
-            prev_upper_range_start: usize::MAX,
+            cur_upper_range: None,
+            prev_upper_range: None,
             prev_upper_phase_at_switch: 0.0,
             lower_crossfade_until: 0.0,
             upper_crossfade_until: 0.0,
@@ -14177,7 +14201,7 @@ impl ApplicationHandler for App {
                         // snapshot courant (joueur a quitté).
                         self.remote_interp
                             .retain(|slot, _| seen_slots.contains(slot));
-                        if !self.remote_interp.is_empty() && self.bot_rig.is_none() {
+                        if !self.remote_interp.is_empty() && self.bot_rigs.is_empty() {
                             self.ensure_player_rig_loaded();
                         }
 
@@ -15587,20 +15611,22 @@ impl ApplicationHandler for App {
                         }
                     }
 
-                    if let Some(rig) = self.bot_rig.as_ref() {
+                    if !self.bot_rigs.is_empty() {
                         let terrain_ref = self.terrain.as_deref();
                         queue_bots(
                             r,
-                            rig,
+                            &self.bot_rigs,
                             &mut self.bots,
                             self.time_sec,
                             dt,
                             terrain_ref,
                             self.world.as_ref(),
                         );
+                        // Les joueurs distants gardent le 1er rig (leur
+                        // model n'est pas encore négocié par le réseau).
                         queue_remote_players(
                             r,
-                            rig,
+                            &self.bot_rigs[0],
                             &self.remote_players,
                             self.time_sec,
                         );
@@ -16306,7 +16332,7 @@ impl ApplicationHandler for App {
                     // on garde ce filet de sécurité pour orienter le
                     // diag de futures régressions.
                     let rig_missing_with_bots =
-                        !self.bots.is_empty() && self.bot_rig.is_none();
+                        !self.bots.is_empty() && self.bot_rigs.is_empty();
                     if rig_missing_with_bots {
                         let banner = format!(
                             "WARNING: rig MD3 manquant — bots dessinés en fallback beam ({})",
@@ -19955,7 +19981,7 @@ fn tick_bots(
 /// ~3 Hz reste lisible à l'œil mais pas distrayante.
 fn queue_bots(
     r: &mut Renderer,
-    rig: &PlayerRig,
+    rigs: &[PlayerRig],
     bots: &mut [BotDriver],
     time_sec: f32,
     dt: f32,
@@ -19979,36 +20005,50 @@ fn queue_bots(
     // pour éliminer le "snap" entre run→idle ou stand→attack.
     const CROSSFADE_SEC: f32 = 0.15;
 
-    // **Anim lookup** : `rig.anims` (animation.cfg parsé) en priorité,
-    // fallback sur les constants `bot_anims::*` si la cfg est absente.
-    let anim = |name: &'static str, fallback: AnimRange| -> AnimRange {
-        rig.anims.get(name).copied().unwrap_or(fallback)
-    };
-    let a_both_death1 = anim("BOTH_DEATH1", bot_anims::BOTH_DEATH1);
-    let a_both_dead1  = anim("BOTH_DEAD1",  bot_anims::BOTH_DEAD1);
-    let a_both_death2 = anim("BOTH_DEATH2", bot_anims::BOTH_DEATH2);
-    let a_both_dead2  = anim("BOTH_DEAD2",  bot_anims::BOTH_DEAD2);
-    let a_both_death3 = anim("BOTH_DEATH3", bot_anims::BOTH_DEATH3);
-    let a_both_dead3  = anim("BOTH_DEAD3",  bot_anims::BOTH_DEAD3);
-    let a_torso_gesture = anim("TORSO_GESTURE", bot_anims::TORSO_GESTURE);
-    let a_torso_attack  = anim("TORSO_ATTACK",  bot_anims::TORSO_ATTACK);
-    let a_torso_stand   = anim("TORSO_STAND",   bot_anims::TORSO_STAND);
-    let a_torso_pain    = anim("TORSO_PAIN1",   bot_anims::TORSO_PAIN1);
-    let a_legs_walk = anim("LEGS_WALK", bot_anims::LEGS_WALK);
-    let a_legs_run  = anim("LEGS_RUN",  bot_anims::LEGS_RUN);
-    let a_legs_back = anim("LEGS_BACK", bot_anims::LEGS_BACK);
-    let a_legs_jump = anim("LEGS_JUMP", bot_anims::LEGS_JUMP);
-    let a_legs_land = anim("LEGS_LAND", bot_anims::LEGS_LAND);
-    let a_legs_jumpb = anim("LEGS_JUMPB", bot_anims::LEGS_JUMPB);
-    let a_legs_landb = anim("LEGS_LANDB", bot_anims::LEGS_LANDB);
-    let a_legs_idle = anim("LEGS_IDLE", bot_anims::LEGS_IDLE);
-    let a_legs_turn = anim("LEGS_TURN", bot_anims::LEGS_TURN);
-
-    let nf_lower = rig.lower.num_frames();
-    let nf_upper = rig.upper.num_frames();
-    let nf_head = rig.head.num_frames();
 
     for d in bots {
+        // **Rig par bot** (v0.10.4) — chaque bot a son propre player model,
+        // donc ses propres ranges d'anim (animation.cfg) et frame counts.
+        let rig = &rigs[d.rig_idx % rigs.len()];
+        // **Teinte adoucie** (v0.10.4) — la teinte forte par bot servait à
+        // distinguer des clones de Sarge. Avec un vrai model + skin par
+        // bot, elle noyait les textures dans un aplat de couleur. On la
+        // mélange à 75 % vers le blanc pour le RENDU : le skin domine, il
+        // reste une nuance d'identité. Kill-feed / rail gardent `d.tint`.
+        let soft = [
+            d.tint[0] * 0.25 + 0.75,
+            d.tint[1] * 0.25 + 0.75,
+            d.tint[2] * 0.25 + 0.75,
+            d.tint[3],
+        ];
+        // **Anim lookup** : `rig.anims` (animation.cfg parsé) en priorité,
+        // fallback sur les constants `bot_anims::*` si la cfg est absente.
+        let anim = |name: &'static str, fallback: AnimRange| -> AnimRange {
+            rig.anims.get(name).copied().unwrap_or(fallback)
+        };
+        let a_both_death1 = anim("BOTH_DEATH1", bot_anims::BOTH_DEATH1);
+        let a_both_dead1  = anim("BOTH_DEAD1",  bot_anims::BOTH_DEAD1);
+        let a_both_death2 = anim("BOTH_DEATH2", bot_anims::BOTH_DEATH2);
+        let a_both_dead2  = anim("BOTH_DEAD2",  bot_anims::BOTH_DEAD2);
+        let a_both_death3 = anim("BOTH_DEATH3", bot_anims::BOTH_DEATH3);
+        let a_both_dead3  = anim("BOTH_DEAD3",  bot_anims::BOTH_DEAD3);
+        let a_torso_gesture = anim("TORSO_GESTURE", bot_anims::TORSO_GESTURE);
+        let a_torso_attack  = anim("TORSO_ATTACK",  bot_anims::TORSO_ATTACK);
+        let a_torso_stand   = anim("TORSO_STAND",   bot_anims::TORSO_STAND);
+        let a_torso_pain    = anim("TORSO_PAIN1",   bot_anims::TORSO_PAIN1);
+        let a_legs_walk = anim("LEGS_WALK", bot_anims::LEGS_WALK);
+        let a_legs_run  = anim("LEGS_RUN",  bot_anims::LEGS_RUN);
+        let a_legs_back = anim("LEGS_BACK", bot_anims::LEGS_BACK);
+        let a_legs_jump = anim("LEGS_JUMP", bot_anims::LEGS_JUMP);
+        let a_legs_land = anim("LEGS_LAND", bot_anims::LEGS_LAND);
+        let a_legs_jumpb = anim("LEGS_JUMPB", bot_anims::LEGS_JUMPB);
+        let a_legs_landb = anim("LEGS_LANDB", bot_anims::LEGS_LANDB);
+        let a_legs_idle = anim("LEGS_IDLE", bot_anims::LEGS_IDLE);
+        let a_legs_turn = anim("LEGS_TURN", bot_anims::LEGS_TURN);
+
+        let nf_lower = rig.lower.num_frames();
+        let nf_upper = rig.upper.num_frames();
+        let nf_head = rig.head.num_frames();
         // --- Bot mort : on joue BOTH_DEATH puis on freeze sur BOTH_DEAD.
         // Variation 0/1/2 selon `death_variant` pour casser l'uniformité
         // (3 anims de mort distinctes en Q3).
@@ -20131,7 +20171,7 @@ fn queue_bots(
                 let head_m = upper_m * head_local;
 
                 let dead_tint = [
-                    d.tint[0] * 0.55, d.tint[1] * 0.55, d.tint[2] * 0.55, d.tint[3],
+                    soft[0] * 0.55, soft[1] * 0.55, soft[2] * 0.55, soft[3],
                 ];
                 let head_tint = bot_head_tint(dead_tint);
                 r.draw_md3_animated(rig.lower.clone(), lower_m, dead_tint, 0, 0, 0.0);
@@ -20160,7 +20200,7 @@ fn queue_bots(
                 let upper_m = lower_m * torso_local;
                 let head_local = rig.upper.tag_transform(fa_u, fb_u, lerp_u, "tag_head").unwrap_or(ident);
                 let head_m = upper_m * head_local;
-                let dead_tint = [d.tint[0] * 0.55, d.tint[1] * 0.55, d.tint[2] * 0.55, d.tint[3]];
+                let dead_tint = [soft[0] * 0.55, soft[1] * 0.55, soft[2] * 0.55, soft[3]];
                 let head_tint = bot_head_tint(dead_tint);
                 r.draw_md3_animated(rig.lower.clone(), lower_m, dead_tint, fa_l, fb_l, lerp_l);
                 r.draw_md3_animated(rig.upper.clone(), upper_m, dead_tint, fa_u, fb_u, lerp_u);
@@ -20254,34 +20294,63 @@ fn queue_bots(
         // le "snap" entre les états (run→idle, idle→attack, etc.).
         if d.lower_anim_start != lower_range.start {
             if d.lower_anim_start != usize::MAX {
-                d.prev_lower_range_start = d.lower_anim_start;
+                d.prev_lower_range = d.cur_lower_range;
                 d.prev_lower_phase_at_switch = time_sec - d.lower_anim_started_at;
                 d.lower_crossfade_until = time_sec + CROSSFADE_SEC;
             }
             d.lower_anim_start = lower_range.start;
             d.lower_anim_started_at = time_sec;
+            d.cur_lower_range = Some(lower_range);
         }
         if d.upper_anim_start != upper_range.start {
             if d.upper_anim_start != usize::MAX {
-                d.prev_upper_range_start = d.upper_anim_start;
+                d.prev_upper_range = d.cur_upper_range;
                 d.prev_upper_phase_at_switch = time_sec - d.upper_anim_started_at;
                 d.upper_crossfade_until = time_sec + CROSSFADE_SEC;
             }
             d.upper_anim_start = upper_range.start;
             d.upper_anim_started_at = time_sec;
+            d.cur_upper_range = Some(upper_range);
         }
         let phase_l = (time_sec - d.lower_anim_started_at) * speed_factor + phase_offset;
         let phase_u = (time_sec - d.upper_anim_started_at) + phase_offset;
-        let (fa_l, fb_l, lerp_l) = lower_range.sample(phase_l, nf_lower);
-        let (fa_u, fb_u, lerp_u) = upper_range.sample(phase_u, nf_upper);
-        // **Crossfade blend factor** — lerp de l'ancienne pose vers la
-        // nouvelle.  `cf = 0` = full ancienne, `cf = 1` = full nouvelle.
-        let _lower_cf = if time_sec < d.lower_crossfade_until {
-            ((time_sec - (d.lower_crossfade_until - CROSSFADE_SEC)) / CROSSFADE_SEC).clamp(0.0, 1.0)
-        } else { 1.0 };
-        let _upper_cf = if time_sec < d.upper_crossfade_until {
-            ((time_sec - (d.upper_crossfade_until - CROSSFADE_SEC)) / CROSSFADE_SEC).clamp(0.0, 1.0)
-        } else { 1.0 };
+        // **Crossfade RÉELLEMENT appliqué** (v0.10.4) — pendant
+        // `CROSSFADE_SEC` après un changement d'anim, on blend la pose de
+        // l'ANCIENNE range (re-samplée à sa phase continuée) vers celle de
+        // la NOUVELLE en réutilisant le lerp 2-frames du renderer :
+        // frame_a = pose ancienne, frame_b = pose nouvelle, lerp = cf.
+        // Élimine le « snap » run→idle / stand→attack / jump→land.  Avant,
+        // `cf` était calculé (`_lower_cf`) mais jamais utilisé.
+        let crossfade = |until: f32| -> f32 {
+            if time_sec < until {
+                ((time_sec - (until - CROSSFADE_SEC)) / CROSSFADE_SEC).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        };
+        let lower_cf = crossfade(d.lower_crossfade_until);
+        let upper_cf = crossfade(d.upper_crossfade_until);
+        let (fa_l, fb_l, lerp_l) = match (lower_cf < 1.0, d.prev_lower_range) {
+            (true, Some(prev)) => {
+                let elapsed = time_sec - (d.lower_crossfade_until - CROSSFADE_SEC);
+                let prev_phase =
+                    (d.prev_lower_phase_at_switch + elapsed) * speed_factor + phase_offset;
+                let (pfa, _, _) = prev.sample(prev_phase, nf_lower);
+                let (nfa, _, _) = lower_range.sample(phase_l, nf_lower);
+                (pfa, nfa, lower_cf)
+            }
+            _ => lower_range.sample(phase_l, nf_lower),
+        };
+        let (fa_u, fb_u, lerp_u) = match (upper_cf < 1.0, d.prev_upper_range) {
+            (true, Some(prev)) => {
+                let elapsed = time_sec - (d.upper_crossfade_until - CROSSFADE_SEC);
+                let prev_phase = (d.prev_upper_phase_at_switch + elapsed) + phase_offset;
+                let (pfa, _, _) = prev.sample(prev_phase, nf_upper);
+                let (nfa, _, _) = upper_range.sample(phase_u, nf_upper);
+                (pfa, nfa, upper_cf)
+            }
+            _ => upper_range.sample(phase_u, nf_upper),
+        };
         // La tête ne s'anime pas en Q3 : on la rend sur la première
         // frame (les meshes head.md3 sont statiques).
         let (fa_h, fb_h, lerp_h) = (0usize, 0usize, 0.0_f32);
@@ -20405,7 +20474,7 @@ fn queue_bots(
         // Tint : pulsation invul si applicable, + flash rouge très léger
         // sur pain pour renforcer le retour visuel sans dépendre d'une
         // animation absente du MD3.
-        let mut tint = invul_tint_override(d.tint, d.invul_until, time_sec);
+        let mut tint = invul_tint_override(soft, d.invul_until, time_sec);
         if recently_hurt {
             let t = ((time_sec - d.last_damage_at) / PAIN_WINDOW_SEC).clamp(0.0, 1.0);
             let mix = 1.0 - t;
