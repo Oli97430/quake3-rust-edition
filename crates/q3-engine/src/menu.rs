@@ -253,9 +253,8 @@ impl Menu {
         self.fullscreen = fs;
     }
 
-    /// Met à jour la liste des maps (ex. après `fs_restart` ou un mod monté
-    /// à chaud). Non-utilisé dans le MVP mais prévu pour plus tard.
-    #[allow(dead_code)]
+    /// Met à jour la liste des maps (ex. après un téléchargement de map
+    /// qui a remonté le VFS à chaud).
     pub fn set_map_list(&mut self, list: Vec<String>) {
         self.map_list = list;
         if self.page == MenuPage::Play {
@@ -986,6 +985,28 @@ impl Menu {
             r.push_text(tx, ty, Self::ITEM_SCALE, color, label);
         }
 
+        // ─────────── Map downloader : ligne de statut ───────────
+        // Bandeau en bas du panel (progression %, erreur, "installee").
+        // Vert = succès, rouge = erreur, cyan = en cours.
+        if self.page == MenuPage::MapDownloader && !self.mapdl_status.is_empty() {
+            let scale = 2.0;
+            let text = truncate_ellipsis(&self.mapdl_status, 64);
+            let tw = text.len() as f32 * 8.0 * scale;
+            let sx = (fb_w - tw) * 0.5;
+            let sy = panel_y + panel_h - 8.0 * scale - 18.0;
+            let lc = self.mapdl_status.to_ascii_lowercase();
+            let col = if lc.contains("erreur") || lc.contains("inconnu") {
+                [1.0, 0.35, 0.30, 1.0]
+            } else if lc.contains("installee") || lc.contains("dispo") {
+                [0.45, 1.0, 0.55, 1.0]
+            } else {
+                [0.40, 0.85, 1.0, 1.0]
+            };
+            r.push_rect(sx - 14.0, sy - 8.0, tw + 28.0, 8.0 * scale + 16.0, [0.0, 0.0, 0.0, 0.55]);
+            r.push_text(sx + 2.0, sy + 2.0, scale, [0.0, 0.0, 0.0, 0.6], &text);
+            r.push_text(sx, sy, scale, col, &text);
+        }
+
         // ─────────── Footer hint ───────────
         let hint = match self.page {
             MenuPage::Root => "UP/DOWN  SELECT      ENTER  CONFIRM      ESC  BACK/QUIT",
@@ -1153,12 +1174,9 @@ impl Menu {
                 if self.mapdl_catalog.is_empty() {
                     v.push("(catalog empty — see map_dl::default_catalog)".into());
                 }
-                if !self.mapdl_status.is_empty() {
-                    // Note : pas un item interactif, juste affichage en bas.
-                    // Le label sera dessiné séparément ; ici on le remet en
-                    // dernier élément pour qu'il apparaisse dans la liste.
-                    v.push(format!("  [{}]", self.mapdl_status));
-                }
+                // Le statut du job n'est PAS un item : il est dessiné
+                // sous le panel dans `draw` (avant, il était poussé ici
+                // au-delà de `item_count()` et donc jamais affiché).
                 v
             }
         }

@@ -143,7 +143,11 @@ Formats : WAV, OGG, MP3, FLAC. Scan récursif jusqu'à 4 niveaux.
 Menu → OPTIONS → MAP DOWNLOADER
 ```
 
-Catalogue inclus : Aerowalk, Cure, ZTN3DM2, Pukka3Tourney2, Lost World. DL HTTP background avec progression live, SHA256, magic ZIP+IBSP check, cap 100 MB. PK3 placés dans `baseq3/`.
+Catalogue inclus (12 maps community classiques, toutes vérifiées) : Aerowalk, Blood Run (ztn3tourney1), ZTN3DM2, Pukka3Tourney2, CPM4A, CPM1A, HUB3DM1, BAL3DM3, Tigger's Den, MRCQ3T2, Overkill, Kaos.
+
+- Source : miroir archival **lvlworld** sur archive.org (URLs stables, extraction à la volée depuis le `.tar`) — q3df/lvlworld direct sont derrière Cloudflare / liens à usage unique.
+- DL HTTP en arrière-plan avec progression live, **SHA256 + taille figés** par entrée, extraction du `.pk3` depuis le `.zip` lvlworld, check magic ZIP+IBSP, cap 100 MB.
+- `.pk3` écrit dans `<install Q3>/baseq3/` (le vrai dossier monté par le VFS), puis **VFS remonté à chaud** : la map apparaît immédiatement dans PLAY, sans relancer le jeu. Les maps déjà installées sont marquées `[OK]`.
 
 Console alternative : `mapdl list` / `mapdl get <id>` / `mapdl status`.
 

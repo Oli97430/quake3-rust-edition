@@ -185,6 +185,8 @@ fn main() -> Result<()> {
     let event_loop = EventLoop::new().context("create event loop")?;
     let mut app = app::App::new(
         Arc::new(vfs),
+        base.clone(),
+        cli.mods.clone(),
         cli.width,
         cli.height,
         cli.map,

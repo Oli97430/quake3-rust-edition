@@ -101,6 +101,12 @@ enum PendingAction {
 
 pub struct App {
     vfs: Arc<Vfs>,
+    /// Racine du jeu (`<base>/baseq3/pak0.pk3`) + mods montés — conservés
+    /// pour pouvoir **remonter le VFS à chaud** après un téléchargement
+    /// de map (cf. `remount_vfs`).  Sans ça, un `.pk3` fraîchement
+    /// téléchargé n'apparaissait qu'au prochain lancement.
+    base_dir: PathBuf,
+    mods: Vec<String>,
     init_width: u32,
     init_height: u32,
     requested_map: Option<String>,
@@ -3170,10 +3176,119 @@ impl Input {
     }
 }
 
+/// Liste des maps jouables pour la page PLAY du menu, à partir du VFS
+/// monté.  Extrait de `App::new` pour pouvoir la **reconstruire à
+/// chaud** après un téléchargement de map (`App::remount_vfs`).
+fn build_map_list(vfs: &Vfs) -> Vec<String> {
+    let mut map_list: Vec<String> = vfs
+        .list_suffix(".bsp")
+        .into_iter()
+        .filter(|p| p.starts_with("maps/"))
+        // **Q3DM0 + Q3DM12 + Q3DM19 supprimées** (v0.9.5++ user
+        // request) — exclues du menu.  Filtrage case-insensitive
+        // pour attraper q3dm0.bsp / Q3DM12.BSP / etc.  Note : on
+        // utilise une regex stricte (`q3dm0.bsp`) sur Q3DM0 pour
+        // ne pas accidentellement matcher q3dm01..q3dm09 si jamais.
+        .filter(|p| {
+            let lc = p.to_ascii_lowercase();
+            if lc.contains("q3dm12") || lc.contains("q3dm19") {
+                return false;
+            }
+            // Match strict q3dm0.bsp (pas q3dm0X)
+            if lc.ends_with("/q3dm0.bsp") || lc == "maps/q3dm0.bsp" {
+                return false;
+            }
+            true
+        })
+        .collect();
+    // **Battle Royale Réunion** (v0.9.5++ ré-intégrée) — la carte
+    // utilise un terrain procédural (pas de BSP), donc elle n'est
+    // pas découverte par `vfs.list_suffix(".bsp")`.  On l'ajoute
+    // manuellement.  Le `load_map` route automatiquement les
+    // `br_*` vers `load_terrain_map`.  Bots gated par cvar
+    // `br_bots` (défaut 0 → réunion vide).
+    let br_entry = "maps/br_reunion.bsp".to_string();
+    if !map_list.iter().any(|m| m == &br_entry) {
+        map_list.push(br_entry);
+    }
+    map_list.sort();
+    map_list
+}
+
 impl App {
+    /// Sonde le job de téléchargement de map courant et pousse un texte
+    /// de statut lisible dans le menu.  Sur `Done` (consommé une seule
+    /// fois via `take_done`), remonte le VFS pour que la map apparaisse
+    /// immédiatement dans PLAY.
+    fn poll_map_downloader(&mut self) {
+        use crate::map_dl::DownloadStatus;
+        if let Some((id, path, maps)) = self.map_dl.take_done() {
+            info!(
+                "mapdl: `{}` installee → {} (maps: {})",
+                id,
+                path.display(),
+                maps.join(", ")
+            );
+            let refreshed = self.remount_vfs();
+            let label = maps.first().cloned().unwrap_or_else(|| id.clone());
+            self.menu.set_mapdl_status(if refreshed {
+                format!("{} installee - dispo dans PLAY ({})", id, label)
+            } else {
+                format!("{} telechargee - relancer le jeu pour la voir", id)
+            });
+            self.menu.set_mapdl_catalog(self.map_dl.menu_labels());
+            return;
+        }
+        let status_str = match self.map_dl.status_snapshot() {
+            // Idle : on laisse le dernier message affiché (ex. "installee").
+            DownloadStatus::Idle => return,
+            DownloadStatus::Downloading { id, received, total } => {
+                if total > 0 {
+                    let pct = (received as f64 / total as f64 * 100.0).min(100.0) as u32;
+                    format!("{} : {}% ({} / {} Ko)", id, pct, received / 1024, total / 1024)
+                } else {
+                    format!("{} : {} Ko recus", id, received / 1024)
+                }
+            }
+            DownloadStatus::Verifying { id } => format!("{} : verification SHA256", id),
+            DownloadStatus::Extracting { id } => format!("{} : extraction PK3", id),
+            // `Done` est consommé par `take_done` ci-dessus.
+            DownloadStatus::Done { id, .. } => format!("{} : OK", id),
+            DownloadStatus::Error { id, message } => format!("{} : ERREUR {}", id, message),
+        };
+        self.menu.set_mapdl_status(status_str);
+    }
+
+    /// Remonte le VFS depuis `base_dir` + mods (nouveaux `.pk3` inclus)
+    /// et reconstruit la liste PLAY du menu.  `App` est le seul détenteur
+    /// de l'`Arc<Vfs>` : les caches renderer/modèles restent valides
+    /// (un pk3 ajouté ne fait qu'étendre l'index).
+    fn remount_vfs(&mut self) -> bool {
+        let mods: Vec<&str> = self.mods.iter().map(String::as_str).collect();
+        match Vfs::mount(&self.base_dir, &mods) {
+            Ok(v) => {
+                info!(
+                    "vfs: remonte ({} fichiers, {} archives)",
+                    v.file_count(),
+                    v.archive_count()
+                );
+                self.vfs = Arc::new(v);
+                let list = build_map_list(&self.vfs);
+                self.menu.set_map_list(list);
+                true
+            }
+            Err(e) => {
+                warn!("vfs: remontage impossible ({}) — map visible au prochain lancement", e);
+                false
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         vfs: Arc<Vfs>,
+        base_dir: PathBuf,
+        mods: Vec<String>,
         width: u32,
         height: u32,
         requested_map: Option<String>,
@@ -3624,51 +3739,22 @@ impl App {
         // éviter un scan à chaque frame. Le menu s'ouvre d'emblée si
         // aucune `--map` n'a été demandée en CLI — c'est le comportement
         // Q3 historique (écran de sélection plutôt qu'un fond vide).
-        let mut map_list: Vec<String> = vfs
-            .list_suffix(".bsp")
-            .into_iter()
-            .filter(|p| p.starts_with("maps/"))
-            // **Q3DM0 + Q3DM12 + Q3DM19 supprimées** (v0.9.5++ user
-            // request) — exclues du menu.  Filtrage case-insensitive
-            // pour attraper q3dm0.bsp / Q3DM12.BSP / etc.  Note : on
-            // utilise une regex stricte (`q3dm0.bsp`) sur Q3DM0 pour
-            // ne pas accidentellement matcher q3dm01..q3dm09 si jamais.
-            .filter(|p| {
-                let lc = p.to_ascii_lowercase();
-                if lc.contains("q3dm12") || lc.contains("q3dm19") {
-                    return false;
-                }
-                // Match strict q3dm0.bsp (pas q3dm0X)
-                if lc.ends_with("/q3dm0.bsp") || lc == "maps/q3dm0.bsp" {
-                    return false;
-                }
-                true
-            })
-            .collect();
-        // **Battle Royale Réunion** (v0.9.5++ ré-intégrée) — la carte
-        // utilise un terrain procédural (pas de BSP), donc elle n'est
-        // pas découverte par `vfs.list_suffix(".bsp")`.  On l'ajoute
-        // manuellement.  Le `load_map` route automatiquement les
-        // `br_*` vers `load_terrain_map`.  Bots gated par cvar
-        // `br_bots` (défaut 0 → réunion vide).
-        let br_entry = "maps/br_reunion.bsp".to_string();
-        if !map_list.iter().any(|m| m == &br_entry) {
-            map_list.push(br_entry);
-        }
-        map_list.sort();
+        let map_list = build_map_list(&vfs);
         let mut menu = crate::menu::Menu::new(map_list, /* in_game */ false);
-        // Seed le catalogue du downloader pour la page menu MapDownloader.
-        let catalog: Vec<(String, String)> = crate::map_dl::MapDownloader::default_catalog()
-            .iter()
-            .map(|e| (e.id.to_string(), format!("{} — {}", e.name, e.author.unwrap_or("?"))))
-            .collect();
-        menu.set_mapdl_catalog(catalog);
+        // **Map downloader** — destination = `<base>/baseq3/` (le VRAI
+        // dossier monté par le VFS, pas un `baseq3/` relatif au CWD qui
+        // n'était jamais indexé).  Le menu reçoit les labels avec le
+        // marqueur `[OK]` pour les maps déjà installées.
+        let map_dl = crate::map_dl::MapDownloader::new(base_dir.join("baseq3"));
+        menu.set_mapdl_catalog(map_dl.menu_labels());
         if requested_map.is_none() {
             menu.open_root();
         }
 
         let this = Self {
             vfs,
+            base_dir,
+            mods,
             init_width: width,
             init_height: height,
             requested_map,
@@ -3788,10 +3874,7 @@ impl App {
             view_kick: 0.0,
             view_kick_pitch: 0.0,
             view_kick_yaw: 0.0,
-            map_dl: crate::map_dl::MapDownloader::new(
-                std::path::PathBuf::from("baseq3"),
-            ),
-            // (Le menu sera seedé après construction — voir set_mapdl_catalog)
+            map_dl,
             hit_marker_until: 0.0,
             kill_marker_until: 0.0,
             armor_flash_until: 0.0,
@@ -3965,6 +4048,7 @@ impl App {
                 self.set_mouse_capture(true);
             }
             MenuAction::LoadMap(path) => {
+                info!("menu: load map `{}` (page {:?}, item {})", path, self.menu.page, self.menu.selected);
                 self.load_map(&path);
                 if self.world.is_some() || self.terrain.is_some() {
                     self.menu.close();
@@ -4047,13 +4131,19 @@ impl App {
                 info!("menu: music stopped");
             }
             MenuAction::DownloadMap(id) => {
-                let started = self.map_dl.start(&id);
-                if started {
-                    self.menu.set_mapdl_status(format!("downloading {}", id));
-                } else {
+                if self.map_dl.is_installed(&id) {
+                    self.menu.set_mapdl_status(format!(
+                        "{} deja installee - voir PLAY",
+                        id
+                    ));
+                } else if self.map_dl.start(&id) {
+                    self.menu.set_mapdl_status(format!("{} : connexion...", id));
+                } else if self.map_dl.status_snapshot().is_active() {
                     self.menu.set_mapdl_status(
-                        "queue full or invalid id".into(),
+                        "un telechargement est deja en cours".into(),
                     );
+                } else {
+                    self.menu.set_mapdl_status(format!("{} : id inconnu", id));
                 }
             }
         }
@@ -8138,8 +8228,13 @@ impl App {
                         crate::map_dl::DownloadStatus::Extracting { id } => {
                             info!("mapdl: `{}` — extraction PK3", id);
                         }
-                        crate::map_dl::DownloadStatus::Done { id, path } => {
-                            info!("mapdl: `{}` — terminé → {}", id, path.display());
+                        crate::map_dl::DownloadStatus::Done { id, path, maps } => {
+                            info!(
+                                "mapdl: `{}` — terminé → {} (maps: {})",
+                                id,
+                                path.display(),
+                                maps.join(", ")
+                            );
                         }
                         crate::map_dl::DownloadStatus::Error { id, message } => {
                             info!("mapdl: `{}` — ERREUR : {}", id, message);
@@ -13658,9 +13753,12 @@ impl App {
                 NamedKey::Escape => self.console.set_open(false),
                 // Tab : auto-complétion façon Q3 (cvars + cmds).
                 NamedKey::Tab => self.console.tab_complete(),
-                _ => {
-                    // Space par ex. arrive aussi en text, on n'insère pas deux fois.
-                }
+                // **Space** est une `NamedKey` chez winit — on retournait
+                // avant d'atteindre `event.text`, donc AUCUNE commande à
+                // arguments (`map q3dm1`, `mapdl get <id>`) n'était
+                // tapable dans la console.
+                NamedKey::Space => self.console.push_char(' '),
+                _ => {}
             }
             return;
         }
@@ -15035,6 +15133,10 @@ impl ApplicationHandler for App {
                 // Pre-compute valeurs qui dépendent de `&self` AVANT de
                 // prendre `self.renderer` en mut borrow (sinon E0502).
                 let railgun_zoom = self.railgun_zoom_ratio();
+                // **Map downloader** — poll à chaque frame (menu ouvert ou
+                // non) : un `Done` remonte le VFS et rafraîchit la liste
+                // PLAY sans redémarrage.  Avant le borrow mut du renderer.
+                self.poll_map_downloader();
 
                 if let Some(r) = self.renderer.as_mut() {
                     // View-bob : on applique l'offset uniquement à la caméra,
@@ -16373,30 +16475,6 @@ impl ApplicationHandler for App {
                     if self.menu.open {
                         let fw = r.width() as f32;
                         let fh = r.height() as f32;
-                        // **Map downloader status refresh** — pousse le
-                        // status courant du job (downloaded %, error,
-                        // done) dans le menu pour affichage live.
-                        let st = self.map_dl.status_snapshot();
-                        let status_str = match st {
-                            crate::map_dl::DownloadStatus::Idle => String::new(),
-                            crate::map_dl::DownloadStatus::Downloading { id, received, total } => {
-                                if total > 0 {
-                                    let pct = (received as f64 / total as f64 * 100.0) as u32;
-                                    format!("{} {}%", id, pct)
-                                } else {
-                                    format!("{} {}KB", id, received / 1024)
-                                }
-                            }
-                            crate::map_dl::DownloadStatus::Verifying { id } =>
-                                format!("{} verifying", id),
-                            crate::map_dl::DownloadStatus::Extracting { id } =>
-                                format!("{} extracting", id),
-                            crate::map_dl::DownloadStatus::Done { id, .. } =>
-                                format!("{} OK", id),
-                            crate::map_dl::DownloadStatus::Error { id, message } =>
-                                format!("{} ERR: {}", id, message),
-                        };
-                        self.menu.set_mapdl_status(status_str);
                         self.menu.draw(r, &self.cvars, fw, fh);
                     }
                     if let Err(e) = r.render(now) {
