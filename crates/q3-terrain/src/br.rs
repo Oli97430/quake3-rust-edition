@@ -87,6 +87,30 @@ pub fn reunion_br_phases() -> Vec<RingPhase> {
     ]
 }
 
+/// Phases d'un match joué dans une zone réduite de rayon `radius`
+/// (commande `br`) : 45 s de mise en place, puis cinq resserrements —
+/// environ sept minutes de match.
+pub fn zone_br_phases(radius: f32) -> Vec<RingPhase> {
+    let steps: [(f32, f32, f32, f32); 6] = [
+        (45.0, 1.0, 1.0, 1.0),
+        (100.0, 1.0, 0.60, 2.0),
+        (90.0, 0.60, 0.35, 4.0),
+        (80.0, 0.35, 0.18, 8.0),
+        (60.0, 0.18, 0.07, 14.0),
+        (45.0, 0.07, 0.015, 25.0),
+    ];
+    steps
+        .iter()
+        .map(|&(duration, from, to, dps_outside)| RingPhase {
+            duration,
+            start_radius: radius * from,
+            end_radius: radius * to,
+            dps_outside,
+            min_poi_tier: 1,
+        })
+        .collect()
+}
+
 /// État courant du ring.  Tient une horloge interne, et expose la
 /// position/rayon courants à interpoler côté renderer.
 pub struct RingShrink {
@@ -101,6 +125,9 @@ pub struct RingShrink {
     next_center: Vec3,
     /// Temps écoulé dans la phase courante (secondes).
     elapsed: f32,
+    /// Centres d'arrivée de chaque phase, tirés d'avance (match en
+    /// zone). Vide = centres choisis parmi les POI au fil du match.
+    planned: Vec<Vec3>,
 }
 
 impl RingShrink {
@@ -116,7 +143,48 @@ impl RingShrink {
             center,
             next_center,
             elapsed: 0.0,
+            planned: Vec::new(),
         }
+    }
+
+    /// Anneau d'un match en zone : part de `center` et se resserre vers
+    /// des points tirés au sort **à l'intérieur** du cercle courant — une
+    /// fois dans la zone, on n'en est jamais chassé par un saut de
+    /// l'anneau. `is_land` écarte les centres en mer ou sur une paroi.
+    pub fn in_zone(
+        phases: Vec<RingPhase>,
+        center: Vec3,
+        seed: u32,
+        is_land: impl Fn(f32, f32) -> bool,
+    ) -> Self {
+        let mut state = seed | 1;
+        let mut rnd = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 8) as f32 / 16_777_216.0
+        };
+        let center = Vec3::new(center.x, center.y, 0.0);
+        let mut planned = Vec::with_capacity(phases.len());
+        let mut at = center;
+        for phase in &phases {
+            // Le cercle d'arrivée reste inclus dans le cercle de départ
+            // tant que le centre bouge de moins que la perte de rayon.
+            let reach = (phase.start_radius - phase.end_radius).max(0.0) * 0.85;
+            let mut next = at;
+            for _ in 0..16 {
+                let (a, d) = (rnd() * std::f32::consts::TAU, reach * rnd().sqrt());
+                let p = at + Vec3::new(a.cos() * d, a.sin() * d, 0.0);
+                if is_land(p.x, p.y) {
+                    next = p;
+                    break;
+                }
+            }
+            planned.push(next);
+            at = next;
+        }
+        let next_center = planned.first().copied().unwrap_or(center);
+        Self { phases, current: 0, center, next_center, elapsed: 0.0, planned }
     }
 
     /// Avance le ring d'un dt. Retourne `true` si on vient de
@@ -134,7 +202,10 @@ impl RingShrink {
             self.center = self.next_center;
             // Choisir le centre de la NEXT-NEXT pour la phase suivante.
             if let Some(next) = self.phases.get(self.current) {
-                self.next_center = pick_next_center(pois, next.min_poi_tier, self.center);
+                self.next_center = match self.planned.get(self.current) {
+                    Some(c) => *c,
+                    None => pick_next_center(pois, next.min_poi_tier, self.center),
+                };
             }
             return true;
         }
@@ -272,9 +343,42 @@ mod tests {
         let r = RingShrink::new(reunion_br_phases(), &pois);
         let c = r.current_center();
         // Le centre initial doit être grosso modo dans l'enveloppe
-        // de l'île (|x| < 14k, |y| < 13k).
-        assert!(c.x.abs() < 14_400.0);
-        assert!(c.y.abs() < 13_200.0);
+        // de l'île (|x| < 144k, |y| < 132k à l'échelle réelle).
+        assert!(c.x.abs() < 144_000.0);
+        assert!(c.y.abs() < 132_000.0);
+    }
+
+    #[test]
+    fn zone_ring_only_ever_shrinks_inside_itself() {
+        let radius = 10_000.0;
+        let home = Vec3::new(40_000.0, -20_000.0, 0.0);
+        for seed in [1u32, 77, 4242] {
+            let mut r = RingShrink::in_zone(zone_br_phases(radius), home, seed, |_, _| true);
+            assert_eq!(r.current_center(), home);
+            assert!((r.current_radius() - radius).abs() < 1.0);
+            let (mut c0, mut r0) = (r.current_center(), r.current_radius());
+            let mut moved = 0.0_f32;
+            while !r.is_finished() {
+                r.tick(1.0, &[]);
+                let (c1, r1) = (r.current_center(), r.current_radius());
+                let step = (c1 - c0).length();
+                assert!(step + r1 <= r0 + 0.5, "le cercle sort du précédent ({step} + {r1} > {r0})");
+                moved += step;
+                (c0, r0) = (c1, r1);
+            }
+            assert!(r0 < radius * 0.02, "rayon final {r0}");
+            assert!(moved > 500.0, "le centre ne bouge pas ({moved})");
+            assert!((c0 - home).length() < radius, "centre final hors de la zone");
+        }
+    }
+
+    #[test]
+    fn zone_ring_keeps_its_centres_on_land() {
+        // Terre à l'ouest seulement : aucun centre ne part à l'est.
+        let r = RingShrink::in_zone(zone_br_phases(8_000.0), Vec3::ZERO, 9, |x, _| x <= 0.0);
+        assert!(r.planned.iter().all(|c| c.x <= 0.0), "{:?}", r.planned);
+        let total: f32 = zone_br_phases(8_000.0).iter().map(|p| p.duration).sum();
+        assert!((360.0..=480.0).contains(&total), "durée du match : {total} s");
     }
 
     #[test]

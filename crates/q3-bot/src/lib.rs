@@ -1,19 +1,23 @@
-//! IA des bots — squelette.
+//! IA des bots.
 //!
 //! Le Q3 original utilise l'**AAS** (Area Awareness System) : un graphe de
-//! zones pré-calculées par `bspc` qui permet au bot de planifier un chemin
-//! en O(log n). Compiler bspc en Rust est un projet à part ; ce crate
-//! fournit donc pour l'instant :
+//! zones pré-calculées par `bspc`. Ici le graphe est généré au chargement
+//! de la map, directement depuis la collision (cf. [`nav`]). Ce crate
+//! fournit :
 //!
 //! * une FSM à 3 états (`Idle`, `Roam`, `Combat`),
 //! * un générateur de commandes (`UserCmd`-like) à consommer par le
 //!   système de mouvement,
-//! * un champ de vision / ligne de tir via [`q3_collision::CollisionWorld`].
-//!
-//! La navigation réelle sera ajoutée quand l'AAS sera portée.
+//! * un champ de vision / ligne de tir via [`q3_collision::CollisionWorld`],
+//! * la navigation : [`nav::NavGraph`] (flood-fill + A*). L'engine calcule
+//!   le chemin et le dépose dans [`Bot::waypoints`], que `Roam` suit.
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::all)]
+
+pub mod nav;
+
+pub use nav::{NavGraph, NavPoint, NavWorld};
 
 use q3_collision::{CollisionWorld, Contents};
 use q3_math::{Angles, Vec3};
@@ -234,7 +238,20 @@ pub struct Bot {
     /// dérivée de [`BotPersonality::preferred_distance`].  Modifie le
     /// seuil close/mid/far du combat tick.
     pub preferred_distance: f32,
+    /// **Chemin bloqué** — levé quand l'anti-stuck se déclenche en Roam.
+    /// L'engine le lit, recalcule un chemin (ou change d'objectif) puis
+    /// le remet à `false`.
+    pub path_blocked: bool,
+    /// Waypoints à atteindre en SAUTANT (arêtes « saut » du graphe de
+    /// navigation), repérés par leur position. Rempli par l'engine avec
+    /// le chemin ; un escalier n'en contient aucun.
+    pub jump_waypoints: SmallVec<[Vec3; 4]>,
 }
+
+/// Rayon horizontal d'arrivée sur un waypoint.
+pub const WAYPOINT_REACH_RADIUS: f32 = 28.0;
+/// Tolérance verticale d'arrivée sur un waypoint (≈ hauteur du hull).
+pub const WAYPOINT_REACH_HEIGHT: f32 = 56.0;
 
 /// Temps sans avancer (secondes) au-delà duquel le bot considère qu'il
 /// est bloqué et déclenche son comportement d'évasion.
@@ -308,6 +325,8 @@ impl Bot {
             dodge_dir: 1.0,
             clock: 0.0,
             preferred_distance: BotPersonality::Balanced.preferred_distance(),
+            path_blocked: false,
+            jump_waypoints: SmallVec::new(),
         }
     }
 
@@ -363,7 +382,11 @@ impl Bot {
             return BotCmd::default();
         };
         let to = wp - self.position;
-        if to.length_squared() < (32.0f32).powi(2) {
+        // Arrivée testée en cylindre (rayon XY + tolérance Z) : les nœuds
+        // de navigation sont au sol, un item peut flotter, et un bot en
+        // l'air au-dessus d'un point de chute ne l'a pas encore atteint.
+        let horiz = (to.x * to.x + to.y * to.y).sqrt();
+        if horiz < WAYPOINT_REACH_RADIUS && to.z.abs() < WAYPOINT_REACH_HEIGHT {
             self.waypoints.remove(0);
             self.stuck_timer = 0.0;
             return BotCmd::default();
@@ -388,6 +411,7 @@ impl Bot {
                 // dès la fin de l'évasion.
                 self.waypoints.remove(0);
                 self.stuck_strafe_phase = UNSTUCK_DURATION;
+                self.path_blocked = true;
                 trace!(
                     "bot {} STUCK detected (traveled {traveled:.1}u) → drop wp + escape",
                     self.name
@@ -448,10 +472,18 @@ impl Bot {
             };
         }
 
+        // **Saut de marche haute** — le waypoint est marqué « saut » par
+        // le graphe de navigation (caisse, rebord plus haut qu'un
+        // step-up). On saute en arrivant dessus ; jamais dans un escalier.
+        let needs_jump = horiz < 72.0
+            && self
+                .jump_waypoints
+                .iter()
+                .any(|j| (*j - wp).length_squared() < 4.0);
         BotCmd {
             forward_move: 1.0,
             right_move: 0.0,
-            up_move: 0.0,
+            up_move: if needs_jump { 1.0 } else { 0.0 },
             view_angles: self.view_angles,
             fire: false,
         }

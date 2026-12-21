@@ -68,8 +68,8 @@ pub fn reunion_pois() -> Vec<Poi> {
         let dlat_m = (lat - CENTER_LAT) * EARTH_M_PER_DEG;
         let dlon_m = (lon - CENTER_LON) * EARTH_M_PER_DEG
             * (CENTER_LAT.to_radians()).cos();
-        // 1 m réel × (1/10 scale) × (1 unit / 0.25 m) = 0.4 unit/m
-        let scale: f64 = 0.4;
+        // Échelle réelle : 1 m = 4 unités (1 unité = 25 cm).
+        let scale: f64 = 0.4 * crate::metadata::REAL_SCALE as f64;
         ((dlon_m * scale) as f32, (dlat_m * scale) as f32)
     }
 
@@ -80,7 +80,8 @@ pub fn reunion_pois() -> Vec<Poi> {
             kind,
             x,
             y,
-            radius,
+            // Rayons de la table donnés au 1/10.
+            radius: radius * crate::metadata::REAL_SCALE,
             tier,
         }
     };
@@ -148,13 +149,13 @@ mod tests {
 
     #[test]
     fn pois_are_within_map_bounds() {
-        // Carte par défaut Réunion 1/10 = 28 800 × 26 400 unités
+        // Carte Réunion à l'échelle réelle = 288 000 × 264 000 unités
         // (cf. `TerrainMeta::reunion_default`).  Demi-bounds avec
-        // marge ocean = ±14 400 / ±13 200.
+        // marge océan = ±144 000 / ±132 000.
         let pois = reunion_pois();
         for p in &pois {
             assert!(
-                p.x.abs() < 14_400.0 && p.y.abs() < 13_200.0,
+                p.x.abs() < 144_000.0 && p.y.abs() < 132_000.0,
                 "POI '{}' hors carte : ({}, {})",
                 p.name,
                 p.x,

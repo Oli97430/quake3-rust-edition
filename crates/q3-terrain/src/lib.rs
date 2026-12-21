@@ -55,6 +55,8 @@ pub mod collision;
 pub mod mesh;
 pub mod metadata;
 pub mod poi;
+pub mod clipmap;
+pub mod synth;
 
 use std::io::Read;
 use std::path::Path;
@@ -102,6 +104,17 @@ pub struct Terrain {
     pub splat: Vec<[u8; 4]>,
     /// Métadonnées (échelle, biomes, POI).
     pub meta: TerrainMeta,
+    /// Ombre portée du décor, par sample (0 = plein soleil, 255 = ombre
+    /// dense). Vide = aucune ombre. Cuite dans les sommets du terrain :
+    /// coût nul au rendu.
+    pub shade: Vec<u8>,
+    /// Tracé peint sur le sol, par sample : `> 0` = route (127 = axe de
+    /// la chaussée), `< 0` = rivière (-127 = milieu du lit). Vide = rien.
+    pub feature: Vec<i8>,
+    /// Relief procédural exact, quand la carte en a un : les requêtes
+    /// ([`Terrain::height_at`], normales, biomes, tracés) le consultent
+    /// alors directement, et la grille ne sert plus que de vue d'ensemble.
+    pub source: Option<std::sync::Arc<synth::Island>>,
 }
 
 impl Terrain {
@@ -197,12 +210,18 @@ impl Terrain {
             samples,
             splat,
             meta,
+            shade: Vec::new(),
+            feature: Vec::new(),
+            source: None,
         })
     }
 
     /// Hauteur monde au point `(x, y)` en unités Q3.  Hors carte → océan
     /// (z = 0). Interpolation bilinéaire entre les 4 samples voisins.
     pub fn height_at(&self, x: f32, y: f32) -> f32 {
+        if let Some(src) = &self.source {
+            return src.height(x, y);
+        }
         let gx = (x - self.meta.origin_x) / self.meta.units_per_sample;
         let gy = (y - self.meta.origin_y) / self.meta.units_per_sample;
         if gx < 0.0
@@ -239,11 +258,42 @@ impl Terrain {
         if channel >= 4 {
             return 0.0;
         }
+        if let Some(src) = &self.source {
+            return src.ground(x, y).splat[channel] as f32 / 255.0;
+        }
         let gx = ((x - self.meta.origin_x) / self.meta.units_per_sample).max(0.0);
         let gy = ((y - self.meta.origin_y) / self.meta.units_per_sample).max(0.0);
         let xi = (gx as usize).min(self.width - 1);
         let yi = (gy as usize).min(self.height - 1);
         self.splat[yi * self.width + xi][channel] as f32 / 255.0
+    }
+
+    /// Tracé au sol en `(x, y)` : `> 0` route, `< 0` rivière, dans
+    /// `[-1, 1]` (sample le plus proche ; 0 hors carte ou sans tracé).
+    pub fn feature_at(&self, x: f32, y: f32) -> f32 {
+        if let Some(src) = &self.source {
+            return src.ground(x, y).feature as f32 / 127.0;
+        }
+        if self.feature.is_empty() {
+            return 0.0;
+        }
+        let gx = ((x - self.meta.origin_x) / self.meta.units_per_sample).round();
+        let gy = ((y - self.meta.origin_y) / self.meta.units_per_sample).round();
+        if gx < 0.0 || gy < 0.0 || gx >= self.width as f32 || gy >= self.height as f32 {
+            return 0.0;
+        }
+        self.feature[gy as usize * self.width + gx as usize] as f32 / 127.0
+    }
+
+    /// Pas d'échantillonnage du relief pour les différences finies et
+    /// les lancers de rayon : celui de la grille, ou 12u quand le
+    /// relief est procédural (la grille est alors bien plus grossière).
+    pub fn probe_step(&self) -> f32 {
+        if self.source.is_some() {
+            12.0
+        } else {
+            self.meta.units_per_sample
+        }
     }
 
     /// Renvoie tous les POI de la carte.
@@ -294,6 +344,7 @@ mod tests {
         let splat = vec![[200, 50, 0, 0]; w * h];
         let meta = TerrainMeta {
             name: "test".into(),
+            world_scale: 1.0,
             width: w,
             height: h,
             z_min: 0.0,
@@ -318,6 +369,9 @@ mod tests {
             samples,
             splat,
             meta,
+            shade: Vec::new(),
+            feature: Vec::new(),
+            source: None,
         }
     }
 

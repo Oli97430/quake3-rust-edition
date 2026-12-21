@@ -4,6 +4,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::all)]
 
+mod ambience;
+mod skydive;
 mod app;
 mod editor;
 #[allow(dead_code)]
@@ -15,6 +17,7 @@ mod map_dl;
 mod menu;
 #[allow(dead_code)]
 mod net;
+mod scenery;
 mod vr;
 
 use anyhow::{Context, Result};

@@ -33,7 +33,7 @@ impl SkyRenderer {
         // Pipeline procédural.
         let proc_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sky-procedural-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/sky.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/atmo.wgsl"), include_str!("shaders/sky.wgsl")).into()),
         });
         let proc_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky-procedural-layout"),

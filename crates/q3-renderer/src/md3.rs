@@ -87,6 +87,24 @@ struct ModelUniform {
     /// y = viewmodel flag (0 = monde/bot, 1 = viewmodel → shading boosté)
     /// zw = padding (alignement 16 octets).
     lerp_pad: [f32; 4],
+    /// rgb = lumière ambiante du lightgrid, w = 1 si l'éclairage d'entité
+    /// est fourni (0 → shading générique key/fill historique).
+    ambient: [f32; 4],
+    /// rgb = lumière dirigée du lightgrid.
+    directed: [f32; 4],
+    /// xyz = direction monde VERS la lumière dirigée.
+    light_dir: [f32; 4],
+}
+
+/// Éclairage d'une entité, échantillonné dans le lightgrid de la map
+/// (cf. `q3_bsp::lightgrid`). Couleurs linéaires déjà mises à l'échelle
+/// par l'appelant (overbright, plancher d'ambiante).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EntityLight {
+    pub ambient: [f32; 3],
+    pub directed: [f32; 3],
+    /// Direction monde normalisée vers la lumière.
+    pub dir: [f32; 3],
 }
 
 /// Sous-mesh d'un MD3 (une surface = un shader).
@@ -139,6 +157,7 @@ struct Md3Instance {
     frame_a: usize,
     frame_b: usize,
     lerp: f32,
+    light: Option<EntityLight>,
 }
 
 /// Cache + pipeline + deux queues (world + overlay/viewmodel).
@@ -375,6 +394,7 @@ impl Md3Renderer {
     }
 
     /// Queue une instance "monde" (pickup, perso, décor).
+    #[allow(clippy::too_many_arguments)]
     pub fn queue_world(
         &mut self,
         mesh: Arc<Md3Gpu>,
@@ -383,6 +403,7 @@ impl Md3Renderer {
         frame_a: usize,
         frame_b: usize,
         lerp: f32,
+        light: Option<EntityLight>,
     ) {
         self.world_instances.push(Md3Instance {
             mesh,
@@ -391,6 +412,7 @@ impl Md3Renderer {
             frame_a,
             frame_b,
             lerp,
+            light,
         });
     }
 
@@ -412,6 +434,7 @@ impl Md3Renderer {
             frame_a,
             frame_b,
             lerp,
+            light: None,
         });
     }
 
@@ -501,6 +524,15 @@ impl Md3Renderer {
                 model: inst.transform.to_cols_array_2d(),
                 color: inst.color,
                 lerp_pad: [inst.lerp.clamp(0.0, 1.0), viewmodel_flag, 0.0, 0.0],
+                ambient: inst
+                    .light
+                    .map_or([0.0; 4], |l| [l.ambient[0], l.ambient[1], l.ambient[2], 1.0]),
+                directed: inst
+                    .light
+                    .map_or([0.0; 4], |l| [l.directed[0], l.directed[1], l.directed[2], 0.0]),
+                light_dir: inst
+                    .light
+                    .map_or([0.0, 0.0, 1.0, 0.0], |l| [l.dir[0], l.dir[1], l.dir[2], 0.0]),
             };
             queue.write_buffer(&uniform_buffers[base + i], 0, bytemuck::bytes_of(&u));
         }

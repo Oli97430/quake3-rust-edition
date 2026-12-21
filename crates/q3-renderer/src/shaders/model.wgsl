@@ -23,6 +23,12 @@ struct ModelUniform {
     model: mat4x4<f32>,
     color: vec4<f32>,
     lerp_pad: vec4<f32>,
+    // rgb = ambiante lightgrid, w = 1 si éclairage d'entité fourni.
+    ambient: vec4<f32>,
+    // rgb = lumière dirigée lightgrid.
+    directed: vec4<f32>,
+    // xyz = direction monde vers la lumière.
+    light_dir: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> inst: ModelUniform;
 
@@ -108,6 +114,23 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // au-dessus de 1.0 en sRGB, mais wgpu fait un clamp implicite et le
     // résultat apparaît comme un highlight "sur-exposé" voulu.
     var final_rgb = base_rgb;
+    if (inst.ambient.w > 0.5) {
+        // **Entity lighting Q3** (R_SetupEntityLighting) : ambiante +
+        // dirigée du lightgrid. Le personnage prend la lumière de la
+        // pièce — sombre dans un couloir, éclairé de côté près d'une
+        // torche — au lieu de briller uniformément.
+        let l = normalize(inst.light_dir.xyz);
+        // Lambert légèrement « wrappé » : terminator doux sur les
+        // modèles low-poly sans aplatir le volume.
+        let ndl = clamp((dot(n, l) + 0.25) / 1.25, 0.0, 1.0);
+        let light = inst.ambient.rgb + inst.directed.rgb * ndl;
+        // Liseré discret, teinté par la lumière reçue : détache la
+        // silhouette des fonds sombres sans effet « néon ».
+        let ndv = clamp(dot(n, v), 0.0, 1.0);
+        let rim = pow(1.0 - ndv, 3.0) * 0.35;
+        let rim_col = (inst.ambient.rgb + inst.directed.rgb * 0.5) * rim;
+        final_rgb = albedo.rgb * inst.color.rgb * (light + rim_col);
+    }
     if (inst.lerp_pad.y > 0.5) {
         // Half-vector pour Blinn-Phong.
         let h = normalize(key_dir + v);

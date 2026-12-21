@@ -20,6 +20,7 @@ pub mod decal;
 pub mod dlight;
 pub mod flare;
 pub mod fog;
+pub mod frustum;
 pub mod fsr;
 pub mod gi;
 pub mod gpu_particle;
@@ -28,9 +29,11 @@ pub mod lightmap;
 pub mod material;
 pub mod md3;
 pub mod particle;
+pub mod rain;
 pub mod post;
 pub mod drone;
 pub mod rt;
+pub mod scenery;
 pub mod sky;
 pub mod terrain;
 pub mod text;
@@ -78,6 +81,11 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// proches (acne control).  Future itération : passer à 1024² ×
 /// 2 cascades pour mieux gérer les distances.
 pub const SHADOW_MAP_SIZE: u32 = 2048;
+
+/// Demi-côté (unités monde) de la zone autour de la caméra où le décor
+/// des cartes terrain projette des ombres dynamiques — identique à
+/// `SHADOW_HALF` dans terrain.wgsl / scenery.wgsl.
+pub const SCENERY_SHADOW_HALF: f32 = 2200.0;
 
 /// **Format HDR** de la passe scene. Tous les pipelines world/3D
 /// (worldspawn, MD3, sky, particles, decals, beams, flares) ciblent
@@ -250,6 +258,8 @@ pub struct Renderer {
     /// prop, +/= instance data.  Sera groupé par nom pour minimiser
     /// les changements de mesh à la frame.
     pending_props: Vec<(String, drone::DroneInstance)>,
+    /// Décor statique instancié de la carte terrain (végétation, rochers…).
+    scenery_gpu: Option<scenery::SceneryGpu>,
     fog_set: FogSet,
     fog_uniform: FogUniform,
 
@@ -275,6 +285,8 @@ pub struct Renderer {
     decal: DecalRenderer,
     dlight: DlightSet,
     particle: ParticleRenderer,
+    /// Pluie des cartes terrain (cf. `Camera::rain`).
+    rain: rain::RainRenderer,
     flare: FlareRenderer,
 
     text: TextRenderer,
@@ -497,7 +509,7 @@ impl Renderer {
                 // RENDER_ATTACHMENT).
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -507,7 +519,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
@@ -892,6 +904,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         let dlight = DlightSet::new(&device, queue.clone());
         let fog_uniform = FogUniform::new(&device, queue.clone());
         let particle = ParticleRenderer::new(device.clone(), queue.clone(), &camera_bgl, SCENE_HDR_FORMAT);
+        let rain = rain::RainRenderer::new(&device, &camera_bgl, SCENE_HDR_FORMAT);
         let flare = FlareRenderer::new(device.clone(), queue.clone(), &camera_bgl, SCENE_HDR_FORMAT);
 
         // Post-process : créé avec des clones pour pouvoir conserver
@@ -956,6 +969,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             drone_gpu: None,
             pending_drones: Vec::new(),
             pending_props: Vec::new(),
+            scenery_gpu: None,
             fog_set: FogSet::default(),
             fog_uniform,
             material_cache: None,
@@ -966,6 +980,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             decal,
             dlight,
             particle,
+            rain,
             flare,
             text,
             window,
@@ -1000,6 +1015,13 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
 
     /// Charge une map BSP sur le GPU (remplace celle déjà chargée s'il y en a).
     pub fn upload_bsp(&mut self, bsp: &Bsp) -> Result<()> {
+        // Terrain et BSP sont exclusifs : on libère le terrain (et son
+        // thread de maillage) et on rend à la caméra sa portée d'arène.
+        self.terrain_gpu = None;
+        self.scenery_gpu = None;
+        self.camera.z_far = 16_384.0;
+        self.camera.sun_dir = glam::Vec3::ZERO;
+        self.camera.rain = 0.0;
         let lightmap = LightmapArray::new(&self.device, &self.queue, bsp);
         let white_layer = lightmap.white_layer;
 
@@ -1192,17 +1214,80 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         }
     }
 
+    /// Installe le décor statique instancié de la carte terrain courante
+    /// (remplace le précédent). Les instances sont envoyées au GPU une
+    /// fois pour toutes ; le rendu ne coûte ensuite rien côté CPU par
+    /// instance.
+    pub fn upload_scenery(
+        &mut self,
+        kinds: &[scenery::SceneryKind],
+        instances: Vec<(u16, scenery::SceneryInstance)>,
+    ) {
+        let params = self.terrain_gpu.as_ref().map(|tg| tg.params()).unwrap_or_default();
+        self.scenery_gpu = Some(scenery::SceneryGpu::new(
+            &self.device,
+            &self.camera_bgl,
+            kinds,
+            instances,
+            params,
+            &self.shadow_bgl,
+            &self.shadow_pass_bgl,
+        ));
+    }
+
+    /// Ajoute ou remplace un secteur du décor (cf.
+    /// [`scenery::SceneryGpu::set_sector`]). Sans effet si aucun décor
+    /// n'a été installé par [`Self::upload_scenery`].
+    pub fn scenery_set_sector(&mut self, key: u64, instances: Vec<(u16, scenery::SceneryInstance)>) {
+        if let Some(sc) = self.scenery_gpu.as_mut() {
+            sc.set_sector(&self.device, key, instances);
+        }
+    }
+
+    /// Retire un secteur du décor.
+    pub fn scenery_remove_sector(&mut self, key: u64) {
+        if let Some(sc) = self.scenery_gpu.as_mut() {
+            sc.remove_sector(key);
+        }
+    }
+
+    /// Retire le décor statique (changement de carte).
+    pub fn clear_scenery(&mut self) {
+        self.scenery_gpu = None;
+    }
+
+    /// Statistiques de rendu du décor statique sur la dernière frame.
+    pub fn scenery_stats(&self) -> Option<scenery::SceneryStats> {
+        self.scenery_gpu.as_ref().map(|s| s.stats())
+    }
+
     /// **Battle Royale** — upload d'un `Terrain` heightmap pour
     /// rendu hors-BSP.  Crée le pipeline terrain dédié et garde un
     /// `Arc<Terrain>` qui sera tickée chaque frame par la sélection
     /// LOD selon la position caméra.
     pub fn upload_terrain(&mut self, terrain: std::sync::Arc<q3_terrain::Terrain>) {
+        self.upload_terrain_shaded(terrain, Default::default());
+    }
+
+    /// Comme [`Self::upload_terrain`], avec les ombres portées et le
+    /// couvert forestier du décor (cuits dans les sommets des terrains à
+    /// relief procédural).
+    pub fn upload_terrain_shaded(
+        &mut self,
+        terrain: std::sync::Arc<q3_terrain::Terrain>,
+        overlays: q3_terrain::clipmap::Overlays,
+    ) {
         let gpu = terrain::TerrainGpu::new(
             self.device.clone(),
             self.queue.clone(),
             &self.camera_bgl,
             terrain,
+            overlays,
+            &self.shadow_bgl,
+            &self.ssr_bgl,
         );
+        // La caméra doit voir jusqu'au bout du brouillard de la carte.
+        self.camera.z_far = gpu.params().z_far();
         self.terrain_gpu = Some(gpu);
         // Le BSP devient inactif quand on bascule en mode terrain
         // (mutuellement exclusifs côté gameplay).
@@ -1279,7 +1364,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     /// Queue une instance MD3 pour la frame en cours (frame 0 statique).
     pub fn draw_md3(&mut self, mesh: Arc<Md3Gpu>, transform: glam::Mat4, color: [f32; 4]) {
         if let Some(md3) = self.md3.as_mut() {
-            md3.queue_world(mesh, transform, color, 0, 0, 0.0);
+            md3.queue_world(mesh, transform, color, 0, 0, 0.0, None);
         }
     }
 
@@ -1296,7 +1381,27 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         lerp: f32,
     ) {
         if let Some(md3) = self.md3.as_mut() {
-            md3.queue_world(mesh, transform, color, frame_a, frame_b, lerp);
+            md3.queue_world(mesh, transform, color, frame_a, frame_b, lerp, None);
+        }
+    }
+
+    /// Comme [`Self::draw_md3_animated`], mais éclairé par le lightgrid de
+    /// la map : `light` vient de `q3_bsp::lightgrid::LightGrid::sample` au
+    /// point où se tient l'entité. Utilisé pour les personnages, qui
+    /// doivent s'assombrir dans l'ombre au lieu de briller uniformément.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_md3_lit(
+        &mut self,
+        mesh: Arc<Md3Gpu>,
+        transform: glam::Mat4,
+        color: [f32; 4],
+        frame_a: usize,
+        frame_b: usize,
+        lerp: f32,
+        light: Option<md3::EntityLight>,
+    ) {
+        if let Some(md3) = self.md3.as_mut() {
+            md3.queue_world(mesh, transform, color, frame_a, frame_b, lerp, light);
         }
     }
 
@@ -1632,7 +1737,11 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         // frame courante. Doit se faire AVANT le render pass car ça
         // crée des buffers (alloc GPU) hors-pass.
         if let Some(tg) = self.terrain_gpu.as_mut() {
-            tg.update_chunks(self.camera.position);
+            let frustum = frustum::Frustum::from_view_proj(&uniform.view_proj);
+            tg.update_chunks(self.camera.position, Some(&frustum));
+            if let Some(sc) = self.scenery_gpu.as_mut() {
+                sc.update(self.camera.position, &frustum);
+            }
         }
 
         // **Buckets de draw** — désormais pré-résolus une fois par map
@@ -1751,6 +1860,62 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             }
         }
 
+        // ─── **Ombres dynamiques du décor** (cartes terrain) ───
+        // La même carte d'ombre, cadrée sur les alentours de la caméra :
+        // arbres, fougères et rochers proches y sont rendus vus du soleil.
+        // Toujours effacée sur une carte terrain, pour que les shaders
+        // lisent « plein soleil » quand il n'y a rien à projeter.
+        if self.terrain_gpu.is_some() {
+            let sun = if self.camera.sun_dir.length_squared() > 0.01 {
+                self.camera.sun_dir.normalize()
+            } else {
+                glam::Vec3::new(-0.4, -0.3, 0.86).normalize()
+            };
+            // Centre aligné sur une grille de 32u : la carte ne « nage »
+            // pas quand la caméra bouge d'un rien.
+            let snap = |v: f32| (v / 32.0).round() * 32.0;
+            let center = glam::Vec3::new(
+                snap(self.camera.position.x),
+                snap(self.camera.position.y),
+                snap(self.camera.position.z),
+            );
+            // Soleil trop bas : ombres interminables, hors carte. Les
+            // shaders retombent alors sur l'ombre cuite (cf. `sun_shadow_weight`).
+            let casts = sun.z > 0.10;
+            let light_dir = if casts { sun } else { glam::Vec3::Z };
+            let up = if light_dir.z.abs() > 0.99 { glam::Vec3::Y } else { glam::Vec3::Z };
+            let sun_view = glam::Mat4::look_at_rh(center + light_dir * 30_000.0, center, up);
+            let h = SCENERY_SHADOW_HALF;
+            // Profondeur linéaire sur 60 000u (cf. biais dans les shaders).
+            let sun_proj = glam::Mat4::orthographic_rh(-h, h, -h, h, 1.0, 60_001.0);
+            self.queue.write_buffer(
+                &self.shadow_uniform,
+                0,
+                bytemuck::cast_slice(&(sun_proj * sun_view).to_cols_array()),
+            );
+            let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scenery-shadow-pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            if let (Some(sc), true) = (self.scenery_gpu.as_ref(), casts) {
+                shadow_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                shadow_pass.set_bind_group(2, &self.shadow_pass_bind_group, &[]);
+                // Les ombres s'allongent quand le soleil descend : on
+                // élargit d'autant la recherche des objets qui en projettent.
+                sc.draw_shadow(&mut shadow_pass, center, h * 1.25 + 350.0 / sun.z.max(0.1));
+            }
+        }
+
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main-pass"),
@@ -1829,7 +1994,12 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             // début de frame (cf. début de `render`).
             if let Some(tg) = self.terrain_gpu.as_ref() {
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                pass.set_bind_group(2, &self.shadow_bind_group, &[]);
+                pass.set_bind_group(3, &self.ssr_bind_group, &[]);
                 tg.draw(&mut pass);
+                if let Some(sc) = self.scenery_gpu.as_ref() {
+                    sc.draw(&mut pass);
+                }
             }
 
             // **Drones GLB** — dessinés séquentiellement avec un seul
@@ -1894,6 +2064,10 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                 sky_pass.set_pipeline(self.sky.procedural_pipeline());
             }
             sky_pass.draw(0..3, 0..1);
+            // Pluie : par-dessus le ciel et le relief, dans la même passe.
+            if self.terrain_gpu.is_some() && self.camera.rain > 0.01 {
+                self.rain.draw(&mut sky_pass, self.camera.rain);
+            }
         }
 
         // --- passe MD3 world : pickups, persos — depth load, alpha blend.
@@ -2087,7 +2261,12 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         // soleil en UV écran pour le raymarch radial dans fs_compose.
         // Direction monde du soleil : matche celle de sky.wgsl
         // (-0.4, -0.3, 0.86) pour cohérence visuelle.
-        let sun_dir_world = glam::Vec3::new(-0.4, -0.3, 0.86).normalize();
+        // Sur les cartes à cycle jour/nuit, le soleil est celui de la caméra.
+        let sun_dir_world = if self.camera.sun_dir.length_squared() > 0.01 {
+            self.camera.sun_dir.normalize()
+        } else {
+            glam::Vec3::new(-0.4, -0.3, 0.86).normalize()
+        };
         // On positionne un point soleil très loin dans cette direction
         // depuis la caméra ; clip-space division donne la projection.
         let sun_world =
