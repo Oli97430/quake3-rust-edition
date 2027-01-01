@@ -302,7 +302,7 @@ impl SceneryGpu {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scenery-shader"),
-            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/atmo.wgsl"), include_str!("shaders/scenery.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/atmo.wgsl"), include_str!("shaders/lights.wgsl"), include_str!("shaders/scenery.wgsl")).into()),
         });
         let params_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scenery-params-bgl"),

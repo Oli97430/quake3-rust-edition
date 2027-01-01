@@ -390,7 +390,7 @@ impl TerrainGpu {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("terrain-shader"),
-            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/atmo.wgsl"), include_str!("shaders/terrain.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/atmo.wgsl"), include_str!("shaders/lights.wgsl"), include_str!("shaders/terrain.wgsl")).into()),
         });
 
         // group 1 = TerrainParams uniform

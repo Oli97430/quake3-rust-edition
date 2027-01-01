@@ -46,9 +46,11 @@ const K_FLOWER_PINK: u16 = 13;
 const K_UNDERFERN: u16 = 14;
 const K_BAMBOO: u16 = 15;
 const K_VACOA: u16 = 16;
-const K_LAMP: u16 = 17;
+pub const K_LAMP: u16 = 17;
 /// Premier des bâtiments, rangés dans l'ordre de [`Build::ALL`].
 const K_BUILD: u16 = 18;
+/// Boutique : ses lumières s'allument la nuit (cf. `lamps`).
+pub const K_SHOP: u16 = K_BUILD + Build::Shop as u16;
 
 /// Au-delà, un bâtiment passe à sa version simplifiée.
 const BUILD_DETAIL: f32 = 2_800.0;

@@ -66,6 +66,38 @@ impl LightGrid {
         Some(Self { origin, cell, bounds, data })
     }
 
+    pub fn origin(&self) -> [f32; 3] {
+        self.origin
+    }
+
+    pub fn cell(&self) -> [f32; 3] {
+        self.cell
+    }
+
+    pub fn bounds(&self) -> [usize; 3] {
+        self.bounds
+    }
+
+    /// Grille prête pour deux textures 3D RGBA8 : couleur dirigée (alpha 255
+    /// si la cellule est à l'air libre) et direction vers la lumière
+    /// (`v * 0.5 + 0.5`). Une cellule noyée dans un mur est neutre, pour ne
+    /// pas peser dans l'interpolation.
+    pub fn texels(&self) -> (Vec<u8>, Vec<u8>) {
+        let count = self.bounds.iter().product::<usize>();
+        let (mut color, mut dir) = (Vec::with_capacity(count * 4), Vec::with_capacity(count * 4));
+        for s in self.data.chunks_exact(8).take(count) {
+            if s[..3] == [0, 0, 0] {
+                color.extend([0, 0, 0, 0]);
+                dir.extend([128, 128, 128, 0]);
+                continue;
+            }
+            color.extend([s[3], s[4], s[5], 255]);
+            let n = decode_dir(s[6], s[7]).map(|v| ((v * 0.5 + 0.5) * 255.0).round() as u8);
+            dir.extend([n[0], n[1], n[2], 255]);
+        }
+        (color, dir)
+    }
+
     /// Éclairage interpolé (trilinéaire) en `pos`. Les cellules noires —
     /// noyées dans un mur — sont ignorées, comme dans Q3. `None` si
     /// aucune des 8 cellules voisines n'est éclairée.
@@ -109,10 +141,7 @@ impl LightGrid {
                 ambient[c] += weight * s[c] as f32 / 255.0;
                 directed[c] += weight * s[3 + c] as f32 / 255.0;
             }
-            // Direction encodée en longitude (octet 6) / latitude (octet 7).
-            let lng = s[6] as f32 * std::f32::consts::TAU / 256.0;
-            let lat = s[7] as f32 * std::f32::consts::TAU / 256.0;
-            let n = [lat.cos() * lng.sin(), lat.sin() * lng.sin(), lng.cos()];
+            let n = decode_dir(s[6], s[7]);
             for c in 0..3 {
                 dir[c] += weight * n[c];
             }
@@ -134,9 +163,26 @@ impl LightGrid {
     }
 }
 
+/// Direction encodée en longitude (octet 6) / latitude (octet 7).
+fn decode_dir(lng: u8, lat: u8) -> [f32; 3] {
+    let lng = lng as f32 * std::f32::consts::TAU / 256.0;
+    let lat = lat as f32 * std::f32::consts::TAU / 256.0;
+    [lat.cos() * lng.sin(), lat.sin() * lng.sin(), lng.cos()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texels_mark_cells_inside_walls() {
+        // Une cellule à l'air libre (lumière du haut), une dans un mur.
+        let data = vec![10, 10, 10, 200, 100, 50, 0, 0, 0, 0, 0, 90, 90, 90, 0, 0];
+        let g = LightGrid::new([0.0; 3], [64.0, 0.0, 0.0], [64.0, 64.0, 128.0], data).unwrap();
+        let (color, dir) = g.texels();
+        assert_eq!(color, [200, 100, 50, 255, 0, 0, 0, 0]);
+        assert_eq!(dir, [128, 128, 255, 255, 128, 128, 128, 0]);
+    }
 
     /// Grille 2×1×1 : cellule 0 rouge éclairée d'en haut, cellule 1 bleue.
     fn two_cells() -> LightGrid {

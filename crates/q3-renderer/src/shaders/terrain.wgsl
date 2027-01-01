@@ -305,6 +305,8 @@ fn shade_water(in: VsOut, sand: vec3<f32>) -> vec3<f32> {
     // Éclat du soleil : étincelles de près, longue traînée au large.
     let rl = max(dot(refl, l), 0.0);
     col = col + sun_col * (pow(rl, 220.0) * 2.6 * near + pow(rl, 160.0) * 0.50 * (1.0 - 0.6 * near));
+    // Lampes, phares et explosions s'y mirent.
+    col = col + local_glint(in.world_pos, refl, 60.0) * 0.8 + bottom * local_light(in.world_pos, n, 0.3) * 0.5;
     // Lumière qui traverse le dos des vagues quand on regarde vers le soleil.
     let back = pow(max(dot(-v, vec3<f32>(l.x, l.y, 0.0)), 0.0), 3.0) * (1.0 - n.z) * 6.0;
     col = col + SEA_SHALLOW * sun_col * back * 0.35 * exp(-d / 90.0) * tparams.sun_dir.w;
@@ -553,7 +555,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             * (hemi * amb * 0.45 * (1.0 - 0.30 * shade)
                + sun_col * n_dot_l * 0.85 * (1.0 - 0.85 * shade)
                  * atmo_cloud_shade(in.world_pos.xy, camera.time_info.x, tparams.fog_color.a)
-                 * (1.0 - 0.65 * camera.view_pos.w))
+                 * (1.0 - 0.65 * camera.view_pos.w)
+               + atmo_moon(l, n) + local_light(in.world_pos, n, 0.0))
             * tparams.sun_dir.w;
 
     // **Rim light** — fresnel grand angle qui souligne les crêtes

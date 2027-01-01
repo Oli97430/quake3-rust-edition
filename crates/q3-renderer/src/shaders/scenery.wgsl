@@ -96,7 +96,12 @@ struct VsOut {
     // pointe de la nervure vers le bord (nulle sur la nervure).
     @location(8) side: vec2<f32>,
     @location(9) nz: f32,
+    // Lampes et explosions proches (par sommet ; au pixel sur les murs).
+    @location(10) lamps: vec3<f32>,
 };
+
+// Lumières locales reçues par le fragment en cours.
+var<private> lamps: vec3<f32>;
 
 // Position monde d'un sommet : échelle (avec fondu de distance),
 // rotation de l'instance, puis vent.
@@ -174,6 +179,10 @@ fn scenery_vertex(in: VsIn) -> VsOut {
     let leaf = smoothstep(0.8, 2.0, in.pos_sway.w);
     let toward_sun = clamp(dot(normalize(world - camera.view_pos.xyz), sun), 0.0, 1.0);
     out.glow = leaf * toward_sun * toward_sun * toward_sun * smoothstep(0.0, 0.15, sun.z);
+    out.lamps = vec3<f32>(0.0);
+    if (!built) {
+        out.lamps = local_light(world, out.normal, 0.7);
+    }
     out.veil = atmo_veil(
         camera.view_pos.xyz, world, camera.time_info.x, sun,
         params.fog_color, params.fog_params,
@@ -212,6 +221,7 @@ struct VsPlain {
     @location(2) veil: vec4<f32>,
     @location(3) sunlit: f32,
     @location(4) glow: f32,
+    @location(5) lamps: vec3<f32>,
 };
 
 @vertex
@@ -224,6 +234,7 @@ fn vs_plain(in: VsIn) -> VsPlain {
     out.veil = full.veil;
     out.sunlit = full.sunlit;
     out.glow = full.glow;
+    out.lamps = full.lamps;
     return out;
 }
 
@@ -247,7 +258,7 @@ fn scenery_light_over(ground_amb: vec3<f32>, albedo: vec3<f32>, n: vec3<f32>, oc
             + sun_col * spec * sunlit;
     // Contre-jour : la face à l'ombre s'allume d'un vert-jaune chaud.
     let through = albedo * vec3<f32>(1.35, 1.30, 0.45) * sun_col * (glow * (1.0 - wrap) * sunlit * 0.9);
-    return (lit + through) * params.sun_dir.w;
+    return (lit + through + albedo * (lamps + atmo_moon(l, n)) * occl) * params.sun_dir.w;
 }
 
 @fragment
@@ -256,6 +267,7 @@ fn fs_plain(in: VsPlain, @builtin(front_facing) front: bool) -> @location(0) vec
     if (!front) {
         n = -n;
     }
+    lamps = in.lamps;
     let col = scenery_light(in.color, n, 1.0, in.sunlit, in.glow, 0.0);
     return vec4<f32>(col * in.veil.a + in.veil.rgb, 1.0);
 }
@@ -362,6 +374,11 @@ fn building_color(in: VsOut, n0: vec3<f32>, front: bool) -> vec3<f32> {
     if (gloss > 0.0) {
         spec = pow(max(dot(n, normalize(sun + v)), 0.0), power) * gloss;
     }
+    // La nuit, les façades claires ne doivent pas luire d'elles-mêmes : moins
+    // de lumière du ciel, mais celle des lampes reste entière.
+    let dim = mix(0.50, 1.0, atmo_day(sun.z));
+    occl = occl * dim;
+    lamps = local_light(in.world, n, 0.0) / dim;
     // (Planchers et murs renvoient une lumière neutre, pas celle de l'herbe.)
     let col = scenery_light_over(vec3<f32>(0.40, 0.37, 0.32), albedo, n, occl, sunlit, 0.0, spec) + emit;
     return col * in.veil.a + in.veil.rgb;
@@ -435,6 +452,7 @@ fn fs_far(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     if (in.info.x < 0.36) {
         return vec4<f32>(building_color(in, n, front), 1.0);
     }
+    lamps = in.lamps;
     let s = surf_coarse(in, n, front);
     let col = scenery_light(s.albedo, n, s.occl, in.sunlit, in.glow, 0.0);
     return vec4<f32>(col * in.veil.a + in.veil.rgb, 1.0);
@@ -447,6 +465,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     let mat = in.info.x;
     let dist = in.info.y;
     let p = in.local;
+    lamps = in.lamps;
     let tuft = mat >= 0.81 && mat < 0.88;
     if (tuft) {
         // ── Touffe de feuilles. Sa normale porte l'éclairage de la masse

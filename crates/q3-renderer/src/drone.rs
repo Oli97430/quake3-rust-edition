@@ -286,11 +286,12 @@ impl DroneRenderer {
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
         camera_bgl: &wgpu::BindGroupLayout,
+        shadow_bgl: &wgpu::BindGroupLayout,
         shadow_pass_bgl: &wgpu::BindGroupLayout,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("drone-shader"),
-            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/atmo.wgsl"), include_str!("shaders/drone.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/atmo.wgsl"), include_str!("shaders/lights.wgsl"), include_str!("shaders/drone.wgsl")).into()),
         });
 
         // **Material BGL** — PBR : 3 textures + sampler + factors uniform.
@@ -389,7 +390,7 @@ impl DroneRenderer {
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("drone-pipeline-layout"),
-            bind_group_layouts: &[camera_bgl, &material_bgl],
+            bind_group_layouts: &[camera_bgl, &material_bgl, shadow_bgl],
             push_constant_ranges: &[],
         });
 

@@ -5,6 +5,7 @@
 #![warn(clippy::all)]
 
 mod ambience;
+mod lamps;
 mod skydive;
 mod vehicle;
 mod video;
@@ -139,7 +140,8 @@ struct Cli {
 fn main() -> Result<()> {
     q3_common::log::init();
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    enter_game_dir(&mut cli);
 
     info!(
         "{} v{} — Rust {}",
@@ -213,6 +215,36 @@ fn main() -> Result<()> {
         .context("event loop")?;
 
     Ok(())
+}
+
+/// Les fichiers livrés avec le jeu (`assets/` : bande-annonce, textures,
+/// cartes, modèles) sont désignés par des chemins relatifs. Lancé d'un
+/// double-clic, le jeu part du dossier de l'exécutable et ne les trouvait
+/// pas : on se place dans le premier dossier parent qui les contient.
+fn enter_game_dir(cli: &mut Cli) {
+    let has_assets = |dir: &Path| dir.join("assets/textures").is_dir() || dir.join("assets/maps").is_dir();
+    let Ok(cwd) = std::env::current_dir() else { return };
+    if has_assets(&cwd) {
+        return;
+    }
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.ancestors().skip(1).take(3).find(|d| has_assets(d)).map(Path::to_path_buf))
+    else {
+        return;
+    };
+    // Les chemins tapés en ligne de commande restent relatifs au dossier
+    // d'où la commande est partie.
+    for path in [&mut cli.base, &mut cli.record, &mut cli.play].into_iter().flatten() {
+        *path = cwd.join(&*path);
+    }
+    if cli.base.is_none() && has_baseq3(&cwd) {
+        cli.base = Some(cwd);
+    }
+    match std::env::set_current_dir(&dir) {
+        Ok(()) => info!("fichiers du jeu : {}", dir.display()),
+        Err(e) => warn!("fichiers du jeu : {} inaccessible : {e}", dir.display()),
+    }
 }
 
 /// Résout un répertoire contenant `baseq3/pak0.pk3` quand l'utilisateur

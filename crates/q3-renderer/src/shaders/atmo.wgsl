@@ -34,7 +34,14 @@ fn atmo_sun_color(sz: f32) -> vec3<f32> {
 
 // Facteur de la lumière ambiante : clair de lune bleuté la nuit.
 fn atmo_ambient(sz: f32) -> vec3<f32> {
-    return mix(vec3<f32>(0.19, 0.25, 0.42), vec3<f32>(1.0, 1.0, 1.0), atmo_day(sz));
+    return mix(vec3<f32>(0.23, 0.30, 0.49), vec3<f32>(1.0, 1.0, 1.0), atmo_day(sz));
+}
+
+// Clair de lune reçu par une surface de normale `n` (lune à l'opposé du
+// soleil, cf. `sky.wgsl`).
+fn atmo_moon(sun: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let moon = normalize(vec3<f32>(-sun.x, -sun.y * 0.6 + 0.25, -sun.z));
+    return vec3<f32>(0.16, 0.22, 0.36) * (max(dot(n, moon), 0.0) * smoothstep(0.0, 0.25, moon.z) * (1.0 - atmo_day(sun.z)));
 }
 
 // Teinte d'une couleur de ciel ou de brouillard donnée pour le plein jour.

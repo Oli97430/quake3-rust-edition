@@ -337,6 +337,8 @@ pub struct App {
     /// Obstacles du décor instancié (troncs, cases, gros rochers) de la
     /// carte terrain courante. Vide sur une map BSP.
     scenery_colliders: SceneryColliders,
+    /// Lampadaires et boutiques des villes chargées.
+    town_lights: crate::lamps::TownLights,
     /// Flux de décor de la carte terrain courante (secteurs chargés
     /// autour de la caméra par un thread de fond).
     scenery_stream: Option<crate::scenery::SceneryStream>,
@@ -4116,6 +4118,7 @@ impl App {
             bots: Vec::new(),
             nav: None,
             scenery_colliders: SceneryColliders::default(),
+            town_lights: Default::default(),
             scenery_stream: None,
             scenery_gen: None,
             ambience: crate::ambience::Ambience::default(),
@@ -4569,6 +4572,7 @@ impl App {
         self.lightgrid = None;
         // Décor instancié de la carte terrain précédente.
         self.scenery_colliders = SceneryColliders::default();
+        self.town_lights = Default::default();
         self.scenery_stream = None;
         self.scenery_gen = None;
         for slot in self.ambient_loops.iter_mut() {
@@ -19421,16 +19425,34 @@ impl ApplicationHandler for App {
                                 Some(crate::scenery::StreamEvent::Add { key, content }) => {
                                     self.scenery_colliders.add_sector(key, &content.colliders);
                                     self.scenery_colliders.add_boxes(key, &content.boxes);
+                                    self.town_lights.add_sector(key, &content.instances);
                                     r.scenery_set_sector(key, content.instances);
                                 }
                                 Some(crate::scenery::StreamEvent::Remove { key }) => {
                                     self.scenery_colliders.remove_sector(key);
+                                    self.town_lights.remove_sector(key);
                                     r.scenery_remove_sector(key);
                                 }
                                 None => break,
                             }
                         }
                     }
+                    // Lumières de la nuit : phares des véhicules conduits,
+                    // puis lampadaires et boutiques les plus proches.
+                    let mut lights = Vec::new();
+                    if self.terrain.is_some() {
+                        let eye = r.camera_mut().position;
+                        let night = crate::lamps::night(r.camera_mut().sun_dir.z);
+                        let drivers = self.bots.iter().filter(|b| !b.health.is_dead()).filter_map(|b| b.riding);
+                        for i in self.driving.into_iter().chain(drivers) {
+                            let Some(v) = self.vehicles.get(i) else { continue };
+                            if lights.len() < 8 && (v.pos - eye).length() < 7000.0 {
+                                lights.extend(crate::lamps::headlights(v, night));
+                            }
+                        }
+                        lights.extend(self.town_lights.nearest(eye, night));
+                    }
+                    r.set_local_lights(lights);
                     if let Err(e) = r.render(now) {
                         warn!("render: {e}");
                     }

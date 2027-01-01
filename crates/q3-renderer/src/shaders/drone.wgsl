@@ -83,6 +83,31 @@ fn vs_main(in: VsIn) -> VsOut {
 }
 
 @group(2) @binding(0) var<uniform> sun_view_proj: mat4x4<f32>;
+@group(2) @binding(1) var shadow_map: texture_depth_2d;
+@group(2) @binding(2) var shadow_cmp: sampler_comparison;
+
+// Identique à `SCENERY_SHADOW_HALF` côté Rust.
+const SHADOW_HALF: f32 = 2200.0;
+
+// Part de soleil reçue : ombre des arbres, des maisons et de l'objet sur
+// lui-même. Sans effet dans les arènes (soleil fixe, autre carte d'ombre).
+fn sun_visibility(pos: vec3<f32>, n: vec3<f32>, sun: vec3<f32>) -> f32 {
+    let t = camera.time_info.yzw;
+    let d = max(abs(pos.x - camera.view_pos.x), abs(pos.y - camera.view_pos.y));
+    let weight = (1.0 - smoothstep(SHADOW_HALF * 0.78, SHADOW_HALF * 0.96, d)) * smoothstep(0.10, 0.24, sun.z)
+               * step(0.01, dot(t, t));
+    // Décalage vers le soleil : un texel de la carte fait 2 unités.
+    let c = sun_view_proj * vec4<f32>(pos + n * 2.5 + sun * 3.0, 1.0);
+    let uv = c.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    var lit = 0.0;
+    for (var y = -1; y <= 1; y = y + 1) {
+        for (var x = -1; x <= 1; x = x + 1) {
+            lit = lit + textureSampleCompareLevel(
+                shadow_map, shadow_cmp, uv + vec2<f32>(f32(x), f32(y)) / 2048.0, c.z - 2.0 / 60000.0);
+        }
+    }
+    return mix(1.0, lit / 9.0, weight);
+}
 
 // Passe d'ombre : profondeur vue du soleil, sans fragment shader.
 @vertex
@@ -130,7 +155,7 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
 
 // Ce que reflète une surface polie dans la direction `r` : ciel dégradé,
 // horizon clair, sol sombre, disque du soleil. `gloss` : 0 = flou, 1 = net.
-fn mirror_world(r: vec3<f32>, l: vec3<f32>, gloss: f32) -> vec3<f32> {
+fn mirror_world(r: vec3<f32>, l: vec3<f32>, gloss: f32, sunlit: f32) -> vec3<f32> {
     let blur = mix(0.55, 0.05, gloss);
     let zenith = vec3<f32>(0.16, 0.34, 0.68);
     let horizon = vec3<f32>(0.80, 0.88, 0.95);
@@ -138,29 +163,29 @@ fn mirror_world(r: vec3<f32>, l: vec3<f32>, gloss: f32) -> vec3<f32> {
     let sky = mix(horizon, zenith, pow(clamp(r.z, 0.0, 1.0), 0.55));
     let col = atmo_sky(mix(ground, sky, smoothstep(-blur, blur, r.z)), l.z);
     let glint = pow(max(dot(r, l), 0.0), mix(30.0, 900.0, gloss)) * mix(0.6, 9.0, gloss);
-    return col + atmo_sun_color(l.z) * glint;
+    return col + atmo_sun_color(l.z) * glint * sunlit;
 }
 
 // Carrosserie, métal, caoutchouc, verre et ampoules des véhicules.
-fn shade_material(kind: f32, color: vec3<f32>, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
+fn shade_material(kind: f32, color: vec3<f32>, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, pos: vec3<f32>, sunlit: f32) -> vec3<f32> {
     // Couleurs saisies en valeurs « écran ».
     let base = pow(color, vec3<f32>(2.2));
     let sun = atmo_sun_color(l.z);
     let hemi = mix(vec3<f32>(0.20, 0.17, 0.12), vec3<f32>(0.52, 0.64, 0.80), n.z * 0.5 + 0.5) * atmo_ambient(l.z);
-    let lit = hemi * 0.75 + sun * max(dot(n, l), 0.0) * 1.05;
+    let lit = hemi * 0.75 + sun * max(dot(n, l), 0.0) * 1.05 * sunlit + atmo_moon(l, n) + local_light(pos, n, 0.0);
     let edge = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
     let r = reflect(-v, n);
     if (kind > 0.70) { // peinture sous vernis
-        return base * lit * 0.95 + mirror_world(r, l, 0.85) * (0.045 + 0.60 * edge);
+        return base * lit * 0.95 + (mirror_world(r, l, 0.85, sunlit) + local_glint(pos, r, 90.0) * 4.0) * (0.045 + 0.60 * edge);
     }
     if (kind > 0.55) { // métal
-        return mirror_world(r, l, 0.55) * base * 0.85 + base * lit * 0.30;
+        return (mirror_world(r, l, 0.55, sunlit) + local_glint(pos, r, 20.0)) * base * 0.85 + base * lit * 0.30;
     }
     if (kind > 0.41) { // mat
         return base * lit * 0.95 + hemi * 0.05 * edge;
     }
     if (kind > 0.29) { // verre
-        return base * lit * 0.35 + mirror_world(r, l, 1.0) * (0.10 + 0.75 * edge);
+        return base * lit * 0.35 + (mirror_world(r, l, 1.0, sunlit) + local_glint(pos, r, 200.0) * 6.0) * (0.10 + 0.75 * edge);
     }
     // Ampoule : discrète de jour, franche la nuit.
     return base * lit * 0.5 + base * mix(3.2, 0.9, atmo_day(l.z));
@@ -169,9 +194,10 @@ fn shade_material(kind: f32, color: vec3<f32>, n: vec3<f32>, v: vec3<f32>, l: ve
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let l = atmo_sun(camera.time_info, vec3<f32>(-0.4, -0.3, 0.86));
+    let sunlit = sun_visibility(in.world_pos, normalize(in.world_normal), l);
     if (in.kind < 0.95) {
         let eye = normalize(camera.view_pos.xyz - in.world_pos);
-        let lit = shade_material(in.kind, in.tint.rgb, normalize(in.world_normal), eye, l);
+        let lit = shade_material(in.kind, in.tint.rgb, normalize(in.world_normal), eye, l, in.world_pos, sunlit);
         return vec4<f32>(lit, in.tint.a);
     }
     // Sample baseColor.
@@ -218,7 +244,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Sun illuminance approximée (lit blanche, intensité 3 stops).
     let sun_color = atmo_sun_color(l.z) * 3.1;
 
-    let direct = (diffuse + specular) * sun_color * n_dot_l;
+    let direct = (diffuse + specular) * sun_color * n_dot_l * sunlit;
 
     // Ambient hémisphère léger.
     let sky_amb = vec3<f32>(0.40, 0.55, 0.70);
@@ -235,6 +261,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let rim = pow(1.0 - n_dot_v, 3.0);
     let rim_col = vec3<f32>(0.55, 0.85, 1.0) * 0.15 * rim * atmo_day(l.z);
 
-    let final_color = direct + ambient + rim_col;
+    let near_light = local_light(in.world_pos, n, 0.0) * base * (1.0 - 0.7 * metallic)
+                   + local_glint(in.world_pos, mirror, mix(120.0, 8.0, roughness)) * f0;
+    let final_color = direct + ambient + rim_col + near_light;
     return vec4<f32>(final_color, in.tint.a * material.base_color.a);
 }

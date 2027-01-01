@@ -17,6 +17,7 @@ pub mod bsp_mesh;
 pub mod camera;
 pub mod cubemap;
 pub mod decal;
+pub mod depth_fx;
 pub mod dlight;
 pub mod flare;
 pub mod fog;
@@ -27,6 +28,8 @@ pub mod gi;
 pub mod gpu_particle;
 pub mod hdr_output;
 pub mod lightmap;
+pub mod light_volume;
+pub mod local_light;
 pub mod material;
 pub mod md3;
 pub mod particle;
@@ -239,6 +242,11 @@ pub struct Renderer {
     camera: Camera,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
+    /// Lumières locales (binding 1 du groupe caméra) et celles posées par
+    /// le jeu pour cette image, hors `dlight`.
+    local_light_buffer: wgpu::Buffer,
+    local_lights: Vec<local_light::LocalLight>,
+    depth_fx: depth_fx::DepthFx,
     camera_bgl: wgpu::BindGroupLayout,
 
     lightmap_bgl: wgpu::BindGroupLayout,
@@ -808,7 +816,23 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                     min_binding_size: None,
                 },
                 count: None,
+            }, wgpu::BindGroupLayoutEntry {
+                // Lumières locales (cf. `lights.wgsl`).
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
             }],
+        });
+        let local_light_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("local-lights"),
+            size: std::mem::size_of::<local_light::LocalLightBuffer>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("camera-bg"),
@@ -816,8 +840,12 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: camera_buffer.as_entire_binding(),
+            }, wgpu::BindGroupEntry {
+                binding: 1,
+                resource: local_light_buffer.as_entire_binding(),
             }],
         });
+        let depth_fx = depth_fx::DepthFx::new(&device, &camera_bgl, &prev_depth_view, size.0, size.1);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world-shader"),
@@ -841,6 +869,36 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -967,6 +1025,9 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             camera,
             camera_buffer,
             camera_bind_group,
+            local_light_buffer,
+            local_lights: Vec::new(),
+            depth_fx,
             camera_bgl,
             lightmap_bgl,
             lightmap_array: None,
@@ -1034,6 +1095,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         self.camera.rain = 0.0;
         let lightmap = LightmapArray::new(&self.device, &self.queue, bsp);
         let white_layer = lightmap.white_layer;
+        let volume = light_volume::LightVolume::new(&self.device, &self.queue, bsp);
 
         let mesh = BspMesh::build(&self.device, bsp, white_layer)?;
         debug!(
@@ -1052,6 +1114,18 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&lightmap.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&volume.color),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&volume.dir),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: volume.uniform.as_entire_binding(),
                 },
             ],
         });
@@ -1173,7 +1247,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     /// seule fois par session (le mesh est partagé).
     pub fn upload_drone_mesh(&mut self, mesh: &q3_model::glb::GlbMesh) {
         let dr = self.drone_gpu.get_or_insert_with(|| {
-            drone::DroneRenderer::new(self.device.clone(), self.queue.clone(), &self.camera_bgl, &self.shadow_pass_bgl)
+            drone::DroneRenderer::new(self.device.clone(), self.queue.clone(), &self.camera_bgl, &self.shadow_bgl, &self.shadow_pass_bgl)
         });
         dr.upload_mesh(mesh);
     }
@@ -1202,7 +1276,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     /// etc.) sous une clé string. Réutilise le pipeline drone.
     pub fn upload_prop(&mut self, name: &str, mesh: &q3_model::glb::GlbMesh) {
         let dr = self.drone_gpu.get_or_insert_with(|| {
-            drone::DroneRenderer::new(self.device.clone(), self.queue.clone(), &self.camera_bgl, &self.shadow_pass_bgl)
+            drone::DroneRenderer::new(self.device.clone(), self.queue.clone(), &self.camera_bgl, &self.shadow_bgl, &self.shadow_pass_bgl)
         });
         dr.upload_prop(name, mesh);
     }
@@ -1542,6 +1616,12 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         });
     }
 
+    /// Lumières locales de cette image (lampadaires, phares), les plus
+    /// importantes d'abord. Les `dlight` s'y ajoutent d'elles-mêmes.
+    pub fn set_local_lights(&mut self, lights: Vec<local_light::LocalLight>) {
+        self.local_lights = lights;
+    }
+
     /// Supprime toutes les dlights — à appeler au changement de map.
     pub fn clear_dlights(&mut self) {
         self.dlight.clear();
@@ -1758,6 +1838,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         // Post-process : recrée scene_capture + bloom mip chain à la
         // nouvelle résolution. Fait une fois par resize, pas chaud.
         self.post.resize(w, h);
+        self.depth_fx.resize(&self.device, &self.prev_depth_view, w, h);
         // PostFx doit re-binder son input HDR sur le nouveau view.
         self.post.set_hdr_input(&self.taa_resolved_view, &self.depth_view);
     }
@@ -1771,6 +1852,8 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         self.decal.prune(now);
         self.dlight.prune(now);
         self.dlight.flush(now);
+        let lights = local_light::LocalLightBuffer::new(self.dlight.local_lights(now).chain(self.local_lights.iter().copied()));
+        self.queue.write_buffer(&self.local_light_buffer, 0, bytemuck::bytes_of(&lights));
         self.particle.prune(now);
 
         // Met à jour le fog uniform : si l'œil est dans un volume, le shader
@@ -2109,6 +2192,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             // pour qu'on fasse 1 draw_indexed par mesh distinct.
             if let Some(dr) = self.drone_gpu.as_ref() {
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                pass.set_bind_group(2, &self.shadow_bind_group, &[]);
                 dr.draw(&mut pass, false);
             }
         }
@@ -2182,6 +2266,34 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                 md3.flush_world(&mut md3_pass, &self.shadow_bind_group, mats);
             }
         }
+
+        // --- Profondeur du monde : gardée à part avant que l'arme tenue en
+        // main ne l'efface. Elle sert à l'occlusion ambiante et aux halos
+        // de cette image, puis aux reflets de l'eau de la suivante.
+        let full_size = wgpu::Extent3d {
+            width: self.surface_config.width.max(1),
+            height: self.surface_config.height.max(1),
+            depth_or_array_layers: 1,
+        };
+        let whole = |texture, aspect| wgpu::ImageCopyTexture {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect,
+        };
+        encoder.copy_texture_to_texture(
+            whole(&self.depth_tex, wgpu::TextureAspect::DepthOnly),
+            whole(&self.prev_depth_tex, wgpu::TextureAspect::DepthOnly),
+            full_size,
+        );
+        self.depth_fx.run(
+            &self.queue,
+            &mut encoder,
+            &self.camera,
+            &self.camera_bind_group,
+            hdr_view,
+            self.taa_frame_index,
+        );
 
         // --- passe DECALS : marques de tir / explosion sur les surfaces.
         // Dessinée avant les beams pour que les faisceaux additifs
@@ -2303,6 +2415,13 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             beam_pass.set_bind_group(0, &self.camera_bind_group, &[]);
             self.beam.flush(&mut beam_pass);
         }
+
+        // Image du monde sans l'arme, pour les reflets de l'image suivante.
+        encoder.copy_texture_to_texture(
+            whole(&self.hdr_color_tex, wgpu::TextureAspect::All),
+            whole(&self.prev_hdr_color_tex, wgpu::TextureAspect::All),
+            full_size,
+        );
 
         // --- passe MD3 overlay : viewmodel — depth CLEAR à 1.0 pour
         // ne pas être clippé par le monde. Couleur conservée (load).
@@ -2437,45 +2556,6 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             .take()
             .map(|path| self.begin_capture(&mut encoder, &frame.texture, path));
 
-        // **Prev-HDR copy** (v0.9.5++ #10) — sauvegarde le HDR de cette
-        // frame pour que le water_shade de la frame suivante puisse y
-        // raymarch les SSR.  Coût : 1 copy GPU plein écran (~0.1ms).
-        let copy_size = wgpu::Extent3d {
-            width: self.surface_config.width.max(1),
-            height: self.surface_config.height.max(1),
-            depth_or_array_layers: 1,
-        };
-        encoder.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
-                texture: &self.hdr_color_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::ImageCopyTexture {
-                texture: &self.prev_hdr_color_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            copy_size,
-        );
-        // Copy depth aussi pour SSR water hit-test next frame.
-        encoder.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
-                texture: &self.depth_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            wgpu::ImageCopyTexture {
-                texture: &self.prev_depth_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            copy_size,
-        );
         // **TAA history copy** (v0.9.5++ #9) — resolved → history pour
         // alimenter le blend de la frame suivante.
         encoder.copy_texture_to_texture(
@@ -2491,7 +2571,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            copy_size,
+            full_size,
         );
 
         self.queue.submit(std::iter::once(encoder.finish()));

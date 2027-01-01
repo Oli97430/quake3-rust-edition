@@ -338,7 +338,11 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let scatter = clamp((vec3<f32>(ndl) + vec3<f32>(0.50, 0.22, 0.14)) / vec3<f32>(1.50, 1.22, 1.14), vec3<f32>(0.0), vec3<f32>(1.0));
     let wrap = mix(vec3<f32>(soft), scatter, skin);
     let hemi = mix(ground, sky, n.z * 0.5 + 0.5);
-    let diffuse = albedo * (1.0 - 0.55 * metal) * (hemi * occl + key * wrap * (0.6 + 0.4 * occl));
+    var near_light = local_light(in.world, n, 0.15);
+    if (outdoor) {
+        near_light = near_light + atmo_moon(l, n);
+    }
+    let diffuse = albedo * (1.0 - 0.55 * metal) * (hemi * occl + key * wrap * (0.6 + 0.4 * occl) + near_light * occl);
 
     // Reflet : GGX pour la source, ciel et sol réfléchis pour le reste.
     var rough = mix(0.66, 0.34, metal) + (wear - 0.5) * 0.22 + (grain.b - 0.5) * 0.12 * near;
@@ -363,7 +367,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let scene = textureSampleLevel(noise_tex, noise_samp, vec2<f32>(atan2(r.y, r.x) * 0.0796, r.z * 0.18), 1.0 + rough * 4.0).r;
     let mirror = mix(ground, sky * 1.35, horizon) * (0.55 + 0.90 * scene);
     let edge = f0 + (max(vec3<f32>(1.0 - rough) * 0.6, f0) - f0) * pow(1.0 - ndv, 5.0);
-    let reflected = mirror * edge * occl;
+    let reflected = (mirror * edge + local_glint(in.world, r, 24.0) * f0 * 1.5) * occl;
 
     // Liseré de ciel : le personnage se détache du décor.
     let rim = pow(1.0 - clamp(dot(n0, v), 0.0, 1.0), 4.0) * (sky * 0.16 + key * 0.16 * clamp(dot(n0, l) + 0.5, 0.0, 1.0));

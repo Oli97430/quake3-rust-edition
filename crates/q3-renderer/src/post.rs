@@ -891,52 +891,8 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // **SSAO depth-based** (v0.9.5++ #8) — vraie occlusion ambiante
-    // calculée depuis le depth buffer.  Algorithme Crytek-simplifié :
-    //   1. Sample center depth z0
-    //   2. Sample 8 voisins en disque (4-pixel radius)
-    //   3. Pour chaque voisin : si son depth est PLUS PROCHE de la
-    //      caméra que z0 dans une plage [near, far], il occulte le
-    //      pixel courant (il bouche la lumière)
-    //   4. ao = 1 - moyenne_occlusion × intensity
-    // Coût : 9 textureLoad par pixel, négligeable sur GPU moderne.
-    // Skip sur le sky (z >= 0.999) — pas d'AO sur l'horizon.
-    let depth_dims = textureDimensions(depth_tex);
-    let center_pixel = vec2<i32>(
-        i32(in.uv.x * f32(depth_dims.x)),
-        i32(in.uv.y * f32(depth_dims.y)),
-    );
-    let center_depth = textureLoad(depth_tex, center_pixel, 0);
-    var ao_factor = 1.0;
-    if (center_depth < 0.999) {
-        // **Kernel SSAO précomputé** (v0.9.5++ perf) — `var` array
-        // (pas `let`) pour permettre l'indexation runtime en WGSL.
-        // Économise 16 trig ops/fragment vs le cos/sin original.
-        var kernel: array<vec2<i32>, 8>;
-        kernel[0] = vec2<i32>( 4,  0);
-        kernel[1] = vec2<i32>( 3,  3);
-        kernel[2] = vec2<i32>( 0,  4);
-        kernel[3] = vec2<i32>(-3,  3);
-        kernel[4] = vec2<i32>(-4,  0);
-        kernel[5] = vec2<i32>(-3, -3);
-        kernel[6] = vec2<i32>( 0, -4);
-        kernel[7] = vec2<i32>( 3, -3);
-        var occlusion = 0.0;
-        for (var i = 0u; i < 8u; i = i + 1u) {
-            let off = kernel[i];
-            let sp = center_pixel + off;
-            let sp_clamped = vec2<i32>(
-                clamp(sp.x, 0, i32(depth_dims.x) - 1),
-                clamp(sp.y, 0, i32(depth_dims.y) - 1),
-            );
-            let sample_depth = textureLoad(depth_tex, sp_clamped, 0);
-            let delta = center_depth - sample_depth;
-            if (delta > 0.0001 && delta < 0.005) {
-                occlusion = occlusion + (1.0 - smoothstep(0.0, 0.005, delta));
-            }
-        }
-        ao_factor = 1.0 - (occlusion / 8.0) * 0.55;
-    }
+    // (Occlusion ambiante : cf. `depth_fx.wgsl`. Ici, la profondeur ne
+    // contient plus que l'arme tenue en main.)
 
     // **Vignette** — dégradé radial doux qui assombrit les coins.
     // Magnitude RÉDUITE 0.20 → 0.10 (v0.9.5++ polish) — le user trouvait
@@ -980,7 +936,7 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
     // **Color grading** appliqué AVANT tonemap : on agit sur l'HDR
     // linéaire pour que le tonemap ACES écrase ensuite proprement les
     // hautes lumières teintées sans clipping fluo.
-    let hdr_combined = (scene + bloom + ghosts + god_rays) * ao_factor * vignette;
+    let hdr_combined = (scene + bloom + ghosts + god_rays) * vignette;
     let graded = color_grade(hdr_combined);
     let mapped = aces_tonemap(graded);
 

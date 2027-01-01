@@ -556,7 +556,7 @@ impl CharacterRenderer {
     }
 }
 
-const SHADER: &str = concat!(include_str!("shaders/atmo.wgsl"), include_str!("shaders/character.wgsl"));
+const SHADER: &str = concat!(include_str!("shaders/atmo.wgsl"), include_str!("shaders/lights.wgsl"), include_str!("shaders/character.wgsl"));
 
 #[cfg(test)]
 mod tests {

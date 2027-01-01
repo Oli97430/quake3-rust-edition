@@ -16,6 +16,7 @@ struct CameraUniform {
     view_proj: mat4x4<f32>,
     view_pos: vec4<f32>,
     inv_view_proj_rot: mat4x4<f32>,
+    time_info: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 
@@ -153,8 +154,14 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         // la scène autour est très lumineuse — Q3 applique un `r_intensity`
         // similaire au viewmodel pour éviter qu'il disparaisse dans le HDR
         // (bien qu'en 1999 le "HDR" se limitait au sRGB saturé).
-        final_rgb = base_rgb * 1.10 + spec_col + rim_col;
+        // L'arme suit l'heure qu'il est (soleil nul = arène, pas de nuit).
+        let sun = camera.time_info.yzw;
+        let day = mix(1.0, mix(0.22, 1.0, smoothstep(-0.12, 0.22, sun.z)), step(0.01, dot(sun, sun)));
+        final_rgb = (base_rgb * 1.10 + spec_col + rim_col) * day;
     }
+
+    final_rgb = final_rgb + albedo.rgb * inst.color.rgb * local_light(in.world_pos, n, 0.3)
+              + local_glint(in.world_pos, reflect(-v, n), 30.0) * 0.25;
 
     // Pas d'alpha-discard : la pipeline MD3 fait déjà du ALPHA_BLENDING.
     // Un seuil `a<0.5` rejetterait toute texture dont la stage sélectionnée
