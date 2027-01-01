@@ -34,6 +34,7 @@
 
 use super::{Datagram, NetIo};
 use q3_bot::{Bot, BotSkill};
+use crate::solids::Solids;
 use q3_collision::{CollisionWorld, Contents};
 use q3_game::movement::{MoveCmd, PhysicsParams, PlayerMove};
 use q3_game::World;
@@ -354,6 +355,10 @@ pub struct ServerSlot {
     /// la baseline et permettre la récupération si le client a manqué
     /// un delta (bit-rot de baseline non détectable autrement).
     snapshots_since_full: u32,
+    /// Dernier full envoyé à **ce** client : ses deltas se calculent
+    /// contre lui. (Une référence commune changeait dès qu'un autre client
+    /// recevait un full : il jetait alors tous ses deltas.)
+    baseline: Option<std::sync::Arc<Snapshot>>,
     /// `Instant::now()` du dernier `UserCmd` reçu avec `BUTTON_FIRE` set.
     /// Le flag `RECENTLY_FIRED` du PlayerState sera actif pendant
     /// `FIRE_FLAG_WINDOW_SEC` après — c'est ce qui déclenche
@@ -477,6 +482,7 @@ impl ServerSlot {
             last_chat_at: None,
             // Forcer un full au tout premier snapshot envoyé.
             snapshots_since_full: u32::MAX,
+            baseline: None,
             last_fire_at: None,
             next_projectile_at: None,
             next_hitscan_at: None,
@@ -961,7 +967,8 @@ struct ServerProjectile {
 #[derive(Clone, Copy)]
 enum Ground<'a> {
     Bsp(&'a CollisionWorld),
-    Terrain(&'a q3_terrain::Terrain),
+    /// Relief, et obstacles posés dessus (troncs, rochers, abris).
+    Terrain(&'a q3_terrain::Terrain, &'a Solids),
 }
 
 impl Ground<'_> {
@@ -978,19 +985,25 @@ impl Ground<'_> {
                     (range, end)
                 }
             }
-            Ground::Terrain(terrain) => {
+            Ground::Terrain(terrain, solids) => {
                 // Marche le long du rayon jusqu'à passer sous le relief
                 // (pas de 40 u, portée utile bornée à 8 000 u).
                 let reach = range.min(8000.0);
+                let mut clear = range;
                 let mut d = 40.0;
                 while d < reach {
                     let p = origin + dir * d;
                     if p.z < terrain.height_at(p.x, p.y) {
-                        return (d, p);
+                        clear = d;
+                        break;
                     }
                     d += 40.0;
                 }
-                (range, origin + dir * range)
+                // Un tronc, un rocher ou un muret arrête le tir avant.
+                if let Some((t, _)) = solids.first_hit(origin, origin + dir * clear) {
+                    clear *= t;
+                }
+                (clear, origin + dir * clear)
             }
         }
     }
@@ -1003,14 +1016,17 @@ impl Ground<'_> {
                 let hit = collision.trace_ray(from, to, Contents::MASK_PLAYERSOLID);
                 (hit.fraction < 1.0).then_some((hit.fraction, hit.end_pos, hit.plane_normal))
             }
-            Ground::Terrain(terrain) => {
+            Ground::Terrain(terrain, solids) => {
                 // Déjà sous la surface : `trace_ray` ne voit que les
                 // passages de dessus à dessous.
                 if from.z < terrain.height_at(from.x, from.y) {
                     return Some((0.0, from, terrain.normal_at(from.x, from.y)));
                 }
                 let hit = terrain.trace_ray(from, to);
-                (hit.fraction < 1.0).then_some((hit.fraction, hit.end_pos, hit.plane_normal))
+                match solids.first_hit(from, to) {
+                    Some((t, normal)) if t < hit.fraction => Some((t, from + (to - from) * t, normal)),
+                    _ => (hit.fraction < 1.0).then_some((hit.fraction, hit.end_pos, hit.plane_normal)),
+                }
             }
         }
     }
@@ -1045,6 +1061,8 @@ pub struct BrSetup {
     pub plane: crate::skydive::Skydive,
     pub crates: Vec<BrCrate>,
     pub vehicles: Vec<crate::vehicle::Vehicle>,
+    /// Obstacles des abris posés autour des camps.
+    pub shelters: Vec<crate::scenery::Collider>,
 }
 
 /// Match Battle Royale simulé par le serveur.
@@ -1116,6 +1134,10 @@ pub struct ServerState {
     /// d'apparition des joueurs sur ce terrain.
     pub terrain: Option<std::sync::Arc<q3_terrain::Terrain>>,
     pub terrain_spawns: Vec<Vec3>,
+    /// Obstacles du décor de cette carte, et abris du match en cours.
+    pub solids: std::sync::Arc<Solids>,
+    /// Temps écoulé depuis le dernier signalement des joueurs à `solids`.
+    solids_clock: f32,
     /// Match Battle Royale en cours : paramètres diffusés aux clients,
     /// anneau simulé ici (dégâts hors zone) et reliquat de dégâts.
     pub br: Option<BrServer>,
@@ -1152,10 +1174,6 @@ pub struct ServerState {
     /// base. Premier à atteindre [`CTF_CAPTURE_LIMIT`] gagne le match.
     pub ctf_red_caps: u32,
     pub ctf_blue_caps: u32,
-    /// Snapshot full le plus récent émis. Sert de **baseline** pour les
-    /// deltas envoyés ensuite à n'importe quel client. Reset à chaque
-    /// nouveau full broadcast (cf. `broadcast_snapshot`).
-    pinned_baseline: Option<Snapshot>,
     /// Projectiles en vol — Vec court (typiquement < 10), pas de structure
     /// indexée nécessaire vu la taille.
     projectiles: Vec<ServerProjectile>,
@@ -1232,7 +1250,6 @@ impl ServerState {
             ctf_blue_caps: 0,
             start: Instant::now(),
             snapshot_accum: 0.0,
-            pinned_baseline: None,
             projectiles: Vec::new(),
             next_projectile_id: 1,
             pending_events: Vec::new(),
@@ -1240,6 +1257,8 @@ impl ServerState {
             pickups_loaded: false,
             terrain: None,
             terrain_spawns: Vec::new(),
+            solids: std::sync::Arc::default(),
+            solids_clock: 0.0,
             br: None,
             match_started_at: Instant::now(),
             match_winner: None,
@@ -1326,15 +1345,31 @@ impl ServerState {
             self.tick_bots(dt_sec, w);
         }
 
+        // 1.ter. Carte terrain : les obstacles se préparent en avance
+        //        autour des joueurs (pas pour ceux qui sont haut en l'air).
+        self.solids_clock += dt_sec;
+        if let Some(land) = self.terrain.as_ref().filter(|_| self.solids_clock >= 0.25) {
+            self.solids_clock = 0.0;
+            let near = self
+                .slots
+                .values()
+                .filter(|s| !s.spectator && s.health > 0)
+                .map(|s| s.player.origin)
+                .filter(|o| o.z - land.height_at(o.x, o.y) < 4_000.0)
+                .map(|o| [o.x, o.y])
+                .collect();
+            self.solids.follow(near);
+        }
+
         // 2. Tick des projectiles — intégration de position avec
         //    collision (BSP, ou relief d'une carte terrain) : on cast un
         //    ray entre origin et next, si impact monde on retire le
         //    projectile (les dégâts sont appliqués dans le même tick).
         //    Sans aucune carte, mode « ligne droite + timeout ».
-        let terrain = self.terrain.clone();
+        let (terrain, solids) = (self.terrain.clone(), self.solids.clone());
         match (world, terrain.as_deref()) {
             (Some(w), _) => self.tick_projectiles_with_collision(dt_sec, Ground::Bsp(&w.collision)),
-            (None, Some(t)) => self.tick_projectiles_with_collision(dt_sec, Ground::Terrain(t)),
+            (None, Some(t)) => self.tick_projectiles_with_collision(dt_sec, Ground::Terrain(t, &solids)),
             (None, None) => self.tick_projectiles_no_collision(dt_sec),
         }
 
@@ -1474,7 +1509,7 @@ impl ServerState {
                      \\maxclients\\{}\
                      \\clients\\{}\
                      \\gametype\\{}\
-                     \\protocol\\1",
+                     \\protocol\\{}",
                     challenge,
                     self.max_clients,
                     self.slots.len(),
@@ -1483,6 +1518,7 @@ impl ServerState {
                         GameType::TeamDeathmatch => "tdm",
                         GameType::CaptureTheFlag => "ctf",
                     },
+                    q3_net::PROTOCOL_VERSION,
                 );
                 let resp = OobMessage {
                     command: "infoResponse".into(),
@@ -1608,6 +1644,7 @@ impl ServerState {
             if std::env::var_os("Q3_NET_GROUND").is_some() {
                 let c = br.crates[0].pos;
                 slot.drop = None;
+                slot.ammo = MAX_AMMO;
                 slot.player.origin = c + Vec3::new(-150.0 - slot_id as f32 * 40.0, 0.0, 40.0);
                 slot.player.velocity = Vec3::ZERO;
                 if let (Some(v), Some(land)) = (br.vehicles.first_mut(), self.terrain.as_ref()) {
@@ -1637,9 +1674,9 @@ impl ServerState {
     /// - Pour chaque client : si son compteur `snapshots_since_full`
     ///   atteint `FULL_SNAPSHOT_INTERVAL`, on lui envoie un full.
     ///   Cela rafraîchit sa baseline et corrige toute désynchro silencieuse.
-    /// - Sinon, on lui envoie un **delta** contre `pinned_baseline`.
+    /// - Sinon, on lui envoie un **delta** contre son dernier full.
     ///
-    /// `pinned_baseline` est mis à jour à chaque tick pour refléter l'état
+    /// Chaque client a sa propre référence (`ServerSlot::baseline`) : l'état
     /// monde « neutre » courant — les champs `client_slot`/`ack_cmd` du
     /// snapshot stocké sont 0 (placeholder), les vraies valeurs sont
     /// rejouées par client au moment de l'encodage.
@@ -1694,25 +1731,28 @@ impl ServerState {
 
         let addrs: Vec<SocketAddr> = self.slots.keys().copied().collect();
 
-        // Une baseline est « utilisable » uniquement si elle existe ET si
-        // tous les clients destinataires l'ont déjà reçue (forcé par le
-        // compteur `snapshots_since_full`). Au tick où l'un d'eux tape
-        // l'intervalle, on lui envoie un full ; il aura alors une nouvelle
-        // baseline pour les deltas suivants.
-        let baseline_for_delta = self.pinned_baseline.clone();
-        let mut new_baseline_published = false;
+        // Référence des deltas à venir pour les clients qui reçoivent un
+        // full à ce tick.
+        let neutral_now = std::sync::Arc::new(neutral_now);
 
         for addr in addrs {
-            let (slot_id, ack_cmd, send_full) = match self.slots.get(&addr) {
-                Some(s) => {
-                    let need_full = baseline_for_delta.is_none()
-                        || s.snapshots_since_full >= FULL_SNAPSHOT_INTERVAL;
-                    (s.slot_id, s.last_cmd_applied, need_full)
-                }
-                None => continue,
-            };
+            let Some(s) = self.slots.get(&addr) else { continue };
+            let (slot_id, ack_cmd) = (s.slot_id, s.last_cmd_applied);
+            let baseline = s
+                .baseline
+                .clone()
+                .filter(|_| s.snapshots_since_full < FULL_SNAPSHOT_INTERVAL);
+            let send_full = baseline.is_none();
 
-            let bytes_result = if send_full {
+            let bytes_result = if let Some(baseline) = baseline {
+                let mut current_for_client = (*neutral_now).clone();
+                current_for_client.ack_cmd = ack_cmd;
+                current_for_client.client_slot = slot_id;
+                // Les events vont dans current → seront copiés dans le
+                // delta par compute_diff (qui prend `current.events`).
+                current_for_client.events = events.clone();
+                SnapshotDelta::compute_diff(&baseline, &current_for_client).encode()
+            } else {
                 let full = Snapshot {
                     server_time,
                     ack_cmd,
@@ -1725,19 +1765,6 @@ impl ServerState {
                     br: self.br.as_ref().map(|b| b.info),
                 };
                 full.encode()
-            } else {
-                // Sûr : `baseline_for_delta` est `Some` si on est ici (le
-                // `send_full` ci-dessus est `true` quand `baseline_for_delta`
-                // est `None`).
-                let baseline = baseline_for_delta.as_ref().unwrap();
-                let mut current_for_client = neutral_now.clone();
-                current_for_client.ack_cmd = ack_cmd;
-                current_for_client.client_slot = slot_id;
-                // Les events vont dans current → seront copiés dans le
-                // delta par compute_diff (qui prend `current.events`).
-                current_for_client.events = events.clone();
-                let delta = SnapshotDelta::compute_diff(baseline, &current_for_client);
-                delta.encode()
             };
 
             let bytes = match bytes_result {
@@ -1760,20 +1787,10 @@ impl ServerState {
             }
             if send_full {
                 slot.snapshots_since_full = 0;
-                new_baseline_published = true;
+                slot.baseline = Some(neutral_now.clone());
             } else {
                 slot.snapshots_since_full = slot.snapshots_since_full.saturating_add(1);
             }
-        }
-
-        // Refresh la baseline globale au premier tick d'un nouveau cycle
-        // full : à ce moment-là, tous les clients qui ont reçu le full
-        // pourront utiliser cette nouvelle baseline pour les deltas
-        // suivants. Tant qu'aucun client n'a reçu de full, on garde
-        // l'ancienne baseline (ou `None` si tout début) — sans ça on
-        // émettrait des deltas contre une baseline que personne n'a.
-        if new_baseline_published {
-            self.pinned_baseline = Some(neutral_now);
         }
     }
 
@@ -2069,6 +2086,7 @@ impl ServerState {
         info!("net/server: nouveau match");
         // Le match Battle Royale précédent est terminé : retour au sol.
         if self.br.take().is_some() {
+            self.solids.set_shelters(&[]);
             let spawns: Vec<(SocketAddr, u8)> = self.slots.values().map(|s| (s.addr, s.slot_id)).collect();
             for (addr, id) in spawns {
                 let at = self.terrain_spawn(id as u64);
@@ -2703,6 +2721,7 @@ impl ServerState {
                 total.min(KNOCKBACK_DAMAGE_MAX),
                 impact.owner == victim_slot_id,
             );
+            debug!("net: impact {:?} du slot {} sur le slot {victim_slot_id}, {total} dégâts", impact.kind, impact.owner);
             self.deal_damage_with_weapon(victim_slot_id, impact.owner, total, weapon);
         }
     }
@@ -2797,6 +2816,7 @@ impl ServerState {
             s.driving = None;
             s.br_out = false;
         }
+        self.solids.set_shelters(setup.as_ref().map_or(&[], |b| b.shelters.as_slice()));
         self.br = match (setup, self.terrain.clone()) {
             (Some(setup), Some(land)) => {
                 let mut info = setup.info;
@@ -3238,7 +3258,7 @@ fn apply_client_packet(
     // borrow `slot` — sinon double-borrow `state.projectiles`/state.slots.
     let mut to_spawn: Vec<ServerProjectile> = Vec::new();
     let mut hitscans: Vec<HitscanRequest> = Vec::new();
-    let terrain = state.terrain.clone();
+    let (terrain, solids) = (state.terrain.clone(), state.solids.clone());
     {
         let Some(slot) = state.slots.get_mut(&addr) else {
             return;
@@ -3248,13 +3268,18 @@ fn apply_client_packet(
         // (même pipeline de déplacement et de tirs dans les deux cas).
         let ground = match (world, terrain.as_deref()) {
             (Some(w), _) => Ground::Bsp(&w.collision),
-            (None, Some(t)) => Ground::Terrain(t),
+            (None, Some(t)) => Ground::Terrain(t, &solids),
             (None, None) => return,
         };
         let params = PhysicsParams::default();
-        for cmd in pkt.cmds {
+        for mut cmd in pkt.cmds {
             if cmd.cmd_number <= slot.last_cmd_applied {
                 continue; // déjà appliqué (paquet doublon ou réordonné)
+            }
+            // Mort : ni tir, ni marche, ni véhicule. La commande compte
+            // quand même (le corps retombe, l'acquittement avance).
+            if slot.health <= 0 && !slot.spectator {
+                cmd = cmd.idle();
             }
             if cmd.buttons & buttons::FIRE != 0 {
                 let now = Instant::now();
@@ -3523,7 +3548,7 @@ fn apply_client_packet(
     // un &World transmis par paramètre).
     let ground = match (world, terrain.as_deref()) {
         (Some(w), _) => Some(Ground::Bsp(&w.collision)),
-        (None, Some(t)) => Some(Ground::Terrain(t)),
+        (None, Some(t)) => Some(Ground::Terrain(t, &solids)),
         (None, None) => None,
     };
     if let Some(ground) = ground {
@@ -3676,7 +3701,7 @@ fn apply_one_usercmd(
     };
 
     // **Battle Royale** : largage et véhicules remplacent la marche.
-    if let (Ground::Terrain(terrain), Some(br)) = (ground, br) {
+    if let (Ground::Terrain(terrain, solids), Some(br)) = (ground, br) {
         let (forward, side) = (UserCmd::dequantize_axis(cmd.forward), UserCmd::dequantize_axis(cmd.side));
         let jump = cmd.buttons & buttons::JUMP != 0;
         let use_now = cmd.buttons & buttons::USE != 0;
@@ -3726,7 +3751,9 @@ fn apply_one_usercmd(
                 brake: jump,
                 road: terrain.feature_at(v.pos.x, v.pos.y) > 0.2,
             };
+            let before = v.pos;
             v.step(drive, |x, y| terrain.height_at(x, y), terrain.meta.water_level, dt);
+            v.collide(before, |hull, vel| solids.push_out(hull, vel), dt);
             slot.player.origin = v.pos + Vec3::Z * 40.0;
             slot.player.velocity = v.heading() * v.speed;
             slot.player.on_ground = true;
@@ -3767,7 +3794,7 @@ fn apply_one_usercmd(
     let prev_origin = slot.player.origin;
     match ground {
         Ground::Bsp(collision) => slot.player.tick_collide(move_cmd, params, collision),
-        Ground::Terrain(terrain) => slot.player.tick_terrain(move_cmd, params, terrain),
+        Ground::Terrain(terrain, _) => slot.player.tick_terrain(move_cmd, params, terrain),
     }
     // **Anti-cheat teleport detection** — si le pmove a déplacé le
     // joueur de plus que `MAX_TELEPORT_SPEED * dt`, on suspecte un
@@ -3788,6 +3815,11 @@ fn apply_one_usercmd(
         // Gel velocity verticale pour éviter que le revert + gravité
         // produise un punch sur la frame suivante.
         slot.player.velocity = Vec3::ZERO;
+    }
+    // Troncs, rochers et abris. Après le contrôle ci-dessus : sortir d'un
+    // obstacle peut déplacer le joueur plus qu'un pas normal.
+    if let Ground::Terrain(_, solids) = ground {
+        solids.push_out(&mut slot.player.origin, &mut slot.player.velocity);
     }
 }
 
@@ -3848,12 +3880,9 @@ fn ray_sphere_hit_distance(
     // Solution exacte : dérivation classique d² + (t - t_closest)² = r²
     // → t = t_closest - sqrt(r² - d_perp²) où d_perp est la distance
     // perpendiculaire (pas la distance au point clampé).
-    let d_perp_sq = oc.length_squared() - t_closest * t_closest;
-    if d_perp_sq.is_sign_negative() {
-        // Numérique : si oc² < t² (origin à l'intérieur de la sphère),
-        // on retourne 0 — contact dès le début.
-        return Some(0.0);
-    }
+    // (Tir plein centre : l'arrondi peut la rendre à peine négative. Ce
+    // n'est pas un contact immédiat — sinon le tir traverserait les murs.)
+    let d_perp_sq = (oc.length_squared() - t_closest * t_closest).max(0.0);
     let half_chord = (radius * radius - d_perp_sq).max(0.0).sqrt();
     let t_hit = t_closest - half_chord;
     if t_hit < 0.0 {
@@ -4116,6 +4145,20 @@ mod tests {
         assert!(d < 0.5);
     }
 
+    /// Un tir plein centre donne la vraie distance, jamais 0 par arrondi
+    /// (les balles parfaitement centrées traversaient les murs).
+    #[test]
+    fn centred_shots_report_the_real_distance() {
+        let origin = Vec3::new(-3600.0, 60_000.0, 3774.0);
+        for k in 0..2000 {
+            let a = k as f32 * 0.37;
+            let center = origin + Vec3::new(a.cos(), a.sin(), (k % 7) as f32 * 0.05 - 0.15) * (200.0 + k as f32);
+            let dist = (center - origin).length();
+            let d = ray_sphere_hit_distance(origin, (center - origin) / dist, 8192.0, center, 24.0).unwrap();
+            assert!((d - (dist - 24.0)).abs() < 2.0, "distance {d} au lieu de {}", dist - 24.0);
+        }
+    }
+
     /// `apply_impact_damage` réduit la santé d'un slot proche, n'affecte
     /// pas un slot hors splash, et incrémente frags/deaths sur kill.
     #[test]
@@ -4212,7 +4255,7 @@ mod tests {
         }
         let info = q3_net::BrMatchInfo { center: [c.x, c.y], radius: 20_000.0, seed: 7, started_ms: 0, bots: 0, island: false };
         let plane = crate::skydive::Skydive::over_zone(c, info.radius, 0.3, 12_000.0);
-        state.set_br_match(Some(BrSetup { info, plane, crates, vehicles }));
+        state.set_br_match(Some(BrSetup { info, plane, crates, vehicles, shelters: Vec::new() }));
         (state, addrs)
     }
 
@@ -4321,6 +4364,110 @@ mod tests {
         assert_eq!(state.slots[&shooter].health, 100, "le tireur est hors du souffle");
     }
 
+    /// Muret et tronc entre deux joueurs : ni balle ni roquette ne passent,
+    /// un corps et un buggy non plus. Abris retirés, tout repasse.
+    #[test]
+    fn island_obstacles_stop_shots_bodies_and_buggies() {
+        let (mut state, [shooter, target], eye) = island_duel();
+        let land = state.terrain.clone().unwrap();
+        let from = state.slots[&shooter].player.origin;
+        let centre = state.slots[&target].player.origin + Vec3::Z * 24.0;
+        let post = crate::scenery::Collider { x: from.x + 200.0, y: from.y, radius: 30.0, top: eye.z + 200.0 };
+        state.solids.set_shelters(&[post]);
+        let solids = state.solids.clone();
+        let dir = (centre - eye).normalize();
+        let shoot = |state: &mut ServerState| {
+            state.fire_hitscan(eye, dir, 0, 7, 2, HITSCAN_RANGE, HitscanTrail::None, Ground::Terrain(&land, &solids), 0);
+            launch(state, EntityKindWire::Rocket, eye, dir * ROCKET_SPEED, 0.0);
+            for _ in 0..100 {
+                state.tick(0.008, None);
+            }
+        };
+        shoot(&mut state);
+        assert!(state.projectiles.is_empty(), "la roquette explose sur l'obstacle");
+        assert_eq!(state.slots[&target].health, 100, "cible à couvert");
+
+        // Le tireur marche droit sur l'obstacle : il ne le traverse pas.
+        let params = PhysicsParams::default();
+        for n in 1..400 {
+            let slot = state.slots.get_mut(&shooter).unwrap();
+            slot.cmd_budget_ms = 1000.0;
+            apply_one_usercmd(slot, br_cmd(n, 1.0, 0), Ground::Terrain(&land, &solids), params, None);
+            let o = state.slots[&shooter].player.origin;
+            let gap = ((o.x - post.x).powi(2) + (o.y - post.y).powi(2)).sqrt();
+            assert!(gap > post.radius, "corps dans l'obstacle : {gap}");
+        }
+        // Un buggy lancé dessus non plus.
+        let mut v = crate::vehicle::Vehicle::new(from, 0.0);
+        v.speed = 900.0;
+        for _ in 0..200 {
+            let before = v.pos;
+            let drive = crate::vehicle::Drive { throttle: 1.0, ..Default::default() };
+            v.step(drive, |x, y| land.height_at(x, y), land.meta.water_level, 0.008);
+            v.collide(before, |h, vel| solids.push_out(h, vel), 0.008);
+            let gap = ((v.pos.x - post.x).powi(2) + (v.pos.y - post.y).powi(2)).sqrt();
+            assert!(gap > post.radius, "buggy dans l'obstacle : {gap}");
+        }
+
+        state.slots.get_mut(&shooter).unwrap().player.origin = from;
+        state.solids.set_shelters(&[]);
+        shoot(&mut state);
+        assert!(state.slots[&target].health < 100, "sans obstacle, le tir porte");
+    }
+
+    /// Un joueur mort n'agit plus, même si son client continue d'envoyer
+    /// tirs, marche et montée en véhicule ; ses commandes sont acquittées.
+    #[test]
+    fn dead_players_cannot_act() {
+        let (mut state, [shooter, target], _) = island_duel();
+        for (health, acts) in [(0, false), (100, true)] {
+            state.slots.get_mut(&shooter).unwrap().health = health;
+            let from = state.slots[&shooter].player.origin;
+            let first = state.slots[&shooter].last_cmd_applied + 1;
+            for k in 0..20 {
+                let mut cmd = br_cmd(first + k, 1.0, buttons::FIRE | buttons::USE);
+                cmd.view_pitch = 0;
+                state.slots.get_mut(&shooter).unwrap().cmd_budget_ms = 1000.0;
+                let pkt = ClientPacket { server_time_ack: 0, cmds: vec![cmd] };
+                apply_client_packet(&mut state, shooter, pkt, None);
+            }
+            let s = &state.slots[&shooter];
+            assert_eq!(s.last_cmd_applied, first + 19);
+            assert_eq!(s.last_fire_at.is_some(), acts);
+            assert_eq!((s.player.origin - from).truncate().length() > 1.0, acts);
+            assert_eq!(state.slots[&target].health < 100, acts);
+        }
+    }
+
+    /// Deux clients arrivés à des instants différents exploitent chacun
+    /// tous les snapshots : aucun delta contre une référence inconnue.
+    #[test]
+    fn clients_joining_at_different_times_use_every_snapshot() {
+        use crate::net::{client::ClientState, NetIo};
+        let bind = || NetIo::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let io = bind();
+        let mut server = ServerState::new(io.local_addr(), 4, io);
+        let to = server.bind_addr;
+        let mut clients: Vec<ClientState> = Vec::new();
+        for step in 0..300 {
+            if step == 0 || step == 60 {
+                let mut c = ClientState::new(to, bind(), "\\name\\x".into());
+                c.start();
+                clients.push(c);
+            }
+            server.tick(0.02, None);
+            std::thread::sleep(Duration::from_millis(3));
+            for c in &mut clients {
+                c.tick(0.02, None);
+            }
+        }
+        for (i, c) in clients.iter().enumerate() {
+            assert_eq!(c.stage, crate::net::ClientStage::Connected, "client {i}");
+            assert!(c.packets_in > 20, "client {i} : {} paquets reçus", c.packets_in);
+            assert_eq!(c.deltas_dropped, 0, "client {i}");
+        }
+    }
+
     /// Un relief entre le tireur et la cible arrête la roquette.
     #[test]
     fn island_rocket_is_stopped_by_the_ground() {
@@ -4362,7 +4509,7 @@ mod tests {
             state.tick_br_match(0.008);
             let slot = state.slots.get_mut(&addr).unwrap();
             slot.cmd_budget_ms = 1000.0;
-            apply_one_usercmd(slot, cmd, Ground::Terrain(&land), params, state.br.as_mut());
+            apply_one_usercmd(slot, cmd, Ground::Terrain(&land, &Solids::default()), params, state.br.as_mut());
             if state.slots[&addr].drop.is_none() {
                 landed_at = Some(n);
                 break;
@@ -4431,7 +4578,7 @@ mod tests {
             state.tick_br_match(0.008);
             let slot = state.slots.get_mut(&addr).unwrap();
             slot.cmd_budget_ms = 1000.0;
-            apply_one_usercmd(slot, br_cmd(n, forward, b), Ground::Terrain(&land), params, state.br.as_mut());
+            apply_one_usercmd(slot, br_cmd(n, forward, b), Ground::Terrain(&land, &Solids::default()), params, state.br.as_mut());
         };
         step(&mut state, 1, 0.0, buttons::USE);
         assert_eq!(state.slots[&addr].driving, Some(0));

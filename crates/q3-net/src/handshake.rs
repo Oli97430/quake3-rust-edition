@@ -36,6 +36,7 @@
 //! dans `q3_common::userinfo`, mais pour le handshake pur on le passe tel
 //! quel : c'est à la couche applicative d'en faire quelque chose.
 
+use crate::messages::PROTOCOL_VERSION;
 use crate::oob::OobMessage;
 use q3_common::Error;
 use std::collections::HashMap;
@@ -126,15 +127,26 @@ impl ClientHandshake {
                 self.state = ClientState::Connecting;
                 let reply = OobMessage {
                     command: "connect".into(),
-                    payload: format!("{} \"{}\"", challenge, self.userinfo).into_bytes(),
+                    // (Version en tête : un nom de joueur ne peut pas la masquer.)
+                    payload: format!("{challenge} \"\\protocol\\{PROTOCOL_VERSION}{}\"", self.userinfo).into_bytes(),
                 };
                 ClientStep::Send(reply.to_bytes())
             }
             (ClientState::Connecting, "connectResponse") => {
+                // Un serveur d'avant la version 2 accepte tout le monde
+                // sans annoncer la sienne.
+                let server = parse_u32_payload(&msg.payload).unwrap_or(1);
+                if server != PROTOCOL_VERSION {
+                    return ClientStep::Failed(version_mismatch(server, PROTOCOL_VERSION));
+                }
                 self.state = ClientState::Connected;
                 let challenge = self.challenge.unwrap_or(0);
                 debug!("handshake: client connecté (challenge={challenge})");
                 ClientStep::Done { challenge }
+            }
+            // Refus expliqué par le serveur.
+            (ClientState::Connecting, "print") => {
+                ClientStep::Failed(String::from_utf8_lossy(&msg.payload).into_owned())
             }
             (_, cmd) => ClientStep::Failed(format!(
                 "client: commande `{cmd}` inattendue en état {:?}",
@@ -274,7 +286,7 @@ impl ServerHandshake {
                     .to_bytes()));
                 };
                 // Payload : `<challenge> "<userinfo>"`
-                let (got_challenge, _userinfo) = match parse_connect_payload(&msg.payload) {
+                let (got_challenge, userinfo) = match parse_connect_payload(&msg.payload) {
                     Some(x) => x,
                     None => {
                         return Ok(Some(OobMessage {
@@ -295,11 +307,23 @@ impl ServerHandshake {
                     }
                     .to_bytes()));
                 }
+                // Une autre version du jeu lirait nos paquets de travers :
+                // refus expliqué plutôt que partie incohérente.
+                let client = userinfo_protocol(&userinfo);
+                if client != PROTOCOL_VERSION {
+                    warn!("connect refusé de {addr} : protocole {client}, attendu {PROTOCOL_VERSION}");
+                    self.slots.remove(&addr);
+                    return Ok(Some(OobMessage {
+                        command: "print".into(),
+                        payload: version_mismatch(PROTOCOL_VERSION, client).into_bytes(),
+                    }
+                    .to_bytes()));
+                }
                 slot.state = SlotState::Connected;
                 debug!("handshake: {addr} connecté (challenge {got_challenge})");
                 let reply = OobMessage {
                     command: "connectResponse".into(),
-                    payload: Vec::new(),
+                    payload: PROTOCOL_VERSION.to_string().into_bytes(),
                 };
                 Ok(Some(reply.to_bytes()))
             }
@@ -339,6 +363,18 @@ impl Default for ServerHandshake {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Version annoncée dans un userinfo ; absente = 1 (jamais annoncée avant).
+fn userinfo_protocol(userinfo: &str) -> u32 {
+    userinfo
+        .split_once("\\protocol\\")
+        .and_then(|(_, rest)| rest.split('\\').next()?.parse().ok())
+        .unwrap_or(1)
+}
+
+fn version_mismatch(server: u32, client: u32) -> String {
+    format!("Different game versions: server protocol {server}, yours {client}. Update the older one.")
 }
 
 fn parse_u32_payload(payload: &[u8]) -> Option<u32> {
@@ -393,6 +429,41 @@ mod tests {
         };
         assert_eq!(challenge, client.challenge().unwrap());
         assert_eq!(client.state(), ClientState::Connected);
+    }
+
+    /// Client d'une autre version : refusé avec une explication, sans slot.
+    #[test]
+    fn other_protocol_versions_are_refused() {
+        for info in ["\\name\\old", "\\protocol\\1\\name\\x", "\\protocol\\99\\name\\x", "\\protocol\\zz"] {
+            let mut server = ServerHandshake::new_with_seed(3);
+            let ask = OobMessage { command: "getchallenge".into(), payload: vec![] }.to_bytes();
+            let reply = OobMessage::parse(&server.handle(addr(), &ask).unwrap().unwrap()).unwrap();
+            let challenge = String::from_utf8(reply.payload).unwrap();
+            let connect =
+                OobMessage { command: "connect".into(), payload: format!("{challenge} \"{info}\"").into_bytes() };
+            let bytes = server.handle(addr(), &connect.to_bytes()).unwrap().unwrap();
+            let reply = OobMessage::parse(&bytes).unwrap();
+            assert_eq!(reply.command, "print", "{info}");
+            assert!(String::from_utf8_lossy(&reply.payload).contains("versions"));
+            assert!(!server.is_connected(&addr()));
+            // Le client reçoit cette explication.
+            let mut client = ClientHandshake::new("");
+            client.state = ClientState::Connecting;
+            assert!(matches!(client.handle(&bytes), ClientStep::Failed(why) if why.contains("versions")));
+        }
+    }
+
+    /// Serveur d'une autre version (ou trop vieux pour le dire) : le
+    /// client renonce.
+    #[test]
+    fn client_refuses_a_server_of_another_version() {
+        for (payload, ok) in [("", false), ("1", false), ("99", false), ("2", PROTOCOL_VERSION == 2)] {
+            let mut client = ClientHandshake::new("");
+            client.state = ClientState::Connecting;
+            let reply = OobMessage { command: "connectResponse".into(), payload: payload.into() };
+            let done = matches!(client.handle(&reply.to_bytes()), ClientStep::Done { .. });
+            assert_eq!(done, ok, "réponse « {payload} »");
+        }
     }
 
     #[test]

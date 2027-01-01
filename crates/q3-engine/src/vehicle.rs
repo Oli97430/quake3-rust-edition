@@ -212,6 +212,31 @@ impl Vehicle {
         self.wheel_spin += dt;
     }
 
+    /// Après un pas parti de `before` : si les obstacles repoussent le
+    /// véhicule (`push_out(corps, vitesse)`), il glisse le long et son cap
+    /// suit la déviation ; s'il bute de face, il pivote pour contourner.
+    pub fn collide(&mut self, before: Vec3, push_out: impl FnOnce(&mut Vec3, &mut Vec3), dt: f32) {
+        let mut hull = self.pos + Vec3::Z * 24.0;
+        let mut vel = self.heading() * self.speed;
+        push_out(&mut hull, &mut vel);
+        if (hull - self.pos).truncate().length() <= 0.5 {
+            return;
+        }
+        self.pos.x = hull.x;
+        self.pos.y = hull.y;
+        let moved = (self.pos - before).truncate();
+        if moved.length() > self.speed.abs() * dt * 0.35 && self.speed > 0.0 {
+            let along = moved.y.atan2(moved.x);
+            let turn = (along - self.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            self.yaw += turn * (6.0 * dt).min(1.0);
+        } else {
+            let side = if self.steer > 0.05 { -1.0 } else { 1.0 };
+            self.yaw += side * 1.8 * dt * self.speed.signum();
+        }
+        self.speed *= 0.985;
+    }
+
     /// Matrice monde du châssis (cap, tangage, roulis, puis position).
     pub fn chassis(&self) -> glam::Mat4 {
         let rot = glam::Quat::from_rotation_z(self.yaw)

@@ -456,10 +456,11 @@ impl NetRuntime {
 
     /// Mode serveur : sert la carte terrain `terrain`, avec `spawns`
     /// comme points d'apparition. Sans effet hors mode serveur.
-    pub fn set_server_terrain(&mut self, terrain: std::sync::Arc<q3_terrain::Terrain>, spawns: Vec<q3_math::Vec3>) {
+    pub fn set_server_terrain(&mut self, terrain: std::sync::Arc<q3_terrain::Terrain>, spawns: Vec<q3_math::Vec3>, solids: crate::solids::Solids) {
         if let Inner::Server(state) = &mut self.inner {
             state.terrain = Some(terrain);
             state.terrain_spawns = spawns;
+            state.solids = std::sync::Arc::new(solids);
         }
     }
 

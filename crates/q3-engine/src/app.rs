@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
+use crate::solids::{SceneryColliders, SHELTER_SECTOR};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, WindowEvent};
@@ -5319,7 +5320,12 @@ impl App {
                     spawns.push(around);
                 }
                 info!("net: le serveur sert la carte terrain ({} points d'apparition)", spawns.len());
-                self.net.set_server_terrain(terrain, spawns);
+                // Mêmes arbres et rochers que le décor affiché.
+                let solids = self
+                    .scenery_gen
+                    .clone()
+                    .map_or_else(crate::solids::Solids::default, crate::solids::Solids::new);
+                self.net.set_server_terrain(terrain, spawns, solids);
             }
         }
         // DEBUG : Q3_BR_ZONE=<lieu|random> lance un match en zone dès le
@@ -5609,7 +5615,9 @@ impl App {
             self.bots.len(),
             crates.len(),
         );
-        // Hôte : le serveur reçoit le match complet (avion, butin, véhicules).
+        let (shelters, solids) = zone_shelters(&terrain, &camps, seed);
+        self.scenery_colliders.add_sector(SHELTER_SECTOR, &solids);
+        // Hôte : le serveur reçoit le match complet (avion, butin, véhicules, abris).
         if remote.is_none() && self.net.mode.is_server() {
             let loot = crates
                 .iter()
@@ -5642,10 +5650,9 @@ impl App {
                 plane: sky.clone(),
                 crates: loot,
                 vehicles: self.vehicles.clone(),
+                shelters: solids,
             }));
         }
-        let (shelters, solids) = zone_shelters(&terrain, &camps, seed);
-        self.scenery_colliders.add_sector(SHELTER_SECTOR, &solids);
         info!("br: {} abris posés autour des camps", shelters.len());
         if let Some(z) = self.zone_match.as_mut() {
             z.players = self.bots.len() + 1;
@@ -15395,7 +15402,11 @@ impl ApplicationHandler for App {
                             self.player.view_angles.pitch =
                                 -(to.z / to.length().max(1.0)).asin().to_degrees();
                             self.input.fire = true;
-                            self.active_weapon = WeaponId::Machinegun;
+                            // (Q3_NET_WEAPON=<emplacement> : 5 = roquettes…)
+                            self.active_weapon = std::env::var("Q3_NET_WEAPON")
+                                .ok()
+                                .and_then(|v| WeaponId::ALL.into_iter().find(|w| w.slot().to_string() == v))
+                                .unwrap_or(WeaponId::Machinegun);
                             if (self.time_sec * 60.0) as u32 % 90 == 0 {
                                 info!(
                                     "net-fire: moi {:?}, cible à {:?} ({} distants : {:?})",
@@ -15536,6 +15547,8 @@ impl ApplicationHandler for App {
                             if let Some(world) = self.world.as_ref() {
                                 let params = q3_game::movement::PhysicsParams::default();
                                 for cmd in &p.cmds_to_replay {
+                                    // (Mort : même règle que le serveur.)
+                                    let cmd = &if my_slot.health <= 0 && !spec { cmd.idle() } else { *cmd };
                                     let dt_ms = cmd.delta_ms.max(1);
                                     let dt = dt_ms as f32 / 1000.0;
                                     if spec {
@@ -15585,6 +15598,8 @@ impl ApplicationHandler for App {
                                 // Carte terrain : même rejeu, sur le relief.
                                 let params = q3_game::movement::PhysicsParams::default();
                                 for cmd in &p.cmds_to_replay {
+                                    // (Mort : même règle que le serveur.)
+                                    let cmd = &if my_slot.health <= 0 && !spec { cmd.idle() } else { *cmd };
                                     let dt = cmd.delta_ms.max(1) as f32 / 1000.0;
                                     let mc = MoveCmd {
                                         forward: q3_net::UserCmd::dequantize_axis(cmd.forward),
@@ -15598,6 +15613,10 @@ impl ApplicationHandler for App {
                                         delta_time: dt,
                                     };
                                     self.player.tick_terrain(mc, params, terrain);
+                                    // (Mêmes obstacles que le serveur, sinon
+                                    // le joueur tremble contre les troncs.)
+                                    self.scenery_colliders
+                                        .push_out(&mut self.player.origin, &mut self.player.velocity);
                                 }
                             }
 
@@ -16037,29 +16056,9 @@ impl ApplicationHandler for App {
                                 };
                                 let before = v.pos;
                                 v.step(drive, |x, y| terrain.height_at(x, y), terrain.meta.water_level, PHYSICS_STEP);
-                                // Troncs et rochers : le buggy glisse le long de
-                                // l'obstacle et son cap suit la déviation ; s'il
-                                // bute de face, il pivote pour le contourner.
-                                let mut hull = v.pos + Vec3::Z * 24.0;
-                                let mut vel = v.heading() * v.speed;
-                                self.scenery_colliders.push_out(&mut hull, &mut vel);
-                                if (hull - v.pos).truncate().length() > 0.5 {
-                                    v.pos.x = hull.x;
-                                    v.pos.y = hull.y;
-                                    let moved = (v.pos - before).truncate();
-                                    let wanted = v.speed.abs() * PHYSICS_STEP;
-                                    if moved.length() > wanted * 0.35 && v.speed > 0.0 {
-                                        let along = moved.y.atan2(moved.x);
-                                        let turn = (along - v.yaw + std::f32::consts::PI)
-                                            .rem_euclid(std::f32::consts::TAU)
-                                            - std::f32::consts::PI;
-                                        v.yaw += turn * (6.0 * PHYSICS_STEP).min(1.0);
-                                    } else {
-                                        let side = if v.steer > 0.05 { -1.0 } else { 1.0 };
-                                        v.yaw += side * 1.8 * PHYSICS_STEP * v.speed.signum();
-                                    }
-                                    v.speed *= 0.985;
-                                }
+                                // Troncs, rochers et abris.
+                                let solids = &self.scenery_colliders;
+                                v.collide(before, |hull, vel| solids.push_out(hull, vel), PHYSICS_STEP);
                                 let (at, h, speed) = (v.pos, v.heading(), v.speed);
                                 self.player.origin = at + Vec3::Z * 40.0;
                                 self.player.velocity = h * speed;
@@ -18648,6 +18647,7 @@ impl ApplicationHandler for App {
                         &self.net.mode,
                         self.vr.is_enabled(),
                         self.net.client_rtt_ms(),
+                        self.net.client_stage(),
                     );
                     // Chat feed : lignes de bots sur kill/death/respawn.
                     // Rendu en bas-gauche, au-dessus du watermark — se
@@ -24738,9 +24738,6 @@ struct Shelter {
     hut: bool,
 }
 
-/// Clé du secteur d'obstacles réservé aux abris du match en zone.
-const SHELTER_SECTOR: u64 = u64::MAX - 7;
-
 /// Abris autour des camps (deux ou trois murets, une cabane un camp sur
 /// deux) et obstacles correspondants : ils bloquent les corps et les tirs.
 fn zone_shelters(
@@ -25038,8 +25035,6 @@ fn hud_ascii(name: &str) -> String {
         .collect()
 }
 
-/// Obstacles cylindriques du décor instancié, rangés dans une grille
-/// pour que le test par frame ne regarde que les voisins immédiats.
 /// Clé de comparaison d'un nom de lieu : minuscules, sans accents ni
 /// ponctuation (« l'hermitage » trouve « L'Hermitage », « belouve »
 /// trouve « Forêt de Bélouve »).
@@ -25626,140 +25621,6 @@ fn draw_big_map(
         "WHEEL: ZOOM    LEFT CLICK: FAST TRAVEL    RIGHT CLICK: BATTLE ROYALE THERE    M: CLOSE"
     };
     r.push_text(lay.x, lay.y + lay.h + 12.0, 1.1, [0.85, 0.92, 1.0, 0.9], hint);
-}
-
-#[derive(Default)]
-struct SceneryColliders {
-    cells: hashbrown::HashMap<(i32, i32), Vec<(u64, crate::scenery::Collider)>>,
-    /// Cellules touchées par chaque secteur de décor (pour le retirer).
-    sectors: hashbrown::HashMap<u64, Vec<(i32, i32)>>,
-}
-
-impl SceneryColliders {
-    /// Côté de cellule — supérieur au diamètre du plus gros obstacle.
-    const CELL: f32 = 384.0;
-    /// Rayon horizontal de la capsule joueur.
-    const BODY_RADIUS: f32 = 15.0;
-
-    /// Ajoute les obstacles du secteur de décor `key`.
-    fn add_sector(&mut self, key: u64, colliders: &[crate::scenery::Collider]) {
-        self.remove_sector(key);
-        let mut touched: Vec<(i32, i32)> = Vec::new();
-        for c in colliders {
-            let cell = ((c.x / Self::CELL).floor() as i32, (c.y / Self::CELL).floor() as i32);
-            self.cells.entry(cell).or_default().push((key, *c));
-            if touched.last() != Some(&cell) && !touched.contains(&cell) {
-                touched.push(cell);
-            }
-        }
-        if !touched.is_empty() {
-            self.sectors.insert(key, touched);
-        }
-    }
-
-    /// Retire les obstacles du secteur de décor `key`.
-    fn remove_sector(&mut self, key: u64) {
-        for cell in self.sectors.remove(&key).unwrap_or_default() {
-            if let Some(list) = self.cells.get_mut(&cell) {
-                list.retain(|(k, _)| *k != key);
-                if list.is_empty() {
-                    self.cells.remove(&cell);
-                }
-            }
-        }
-    }
-
-    /// Un tronc ou un rocher coupe-t-il le segment `a → b` ? (Les deux
-    /// extrémités sont des yeux : un obstacle plus bas ne gêne pas.)
-    fn blocks(&self, a: Vec3, b: Vec3) -> bool {
-        if self.cells.is_empty() {
-            return false;
-        }
-        let ab = (b - a).truncate();
-        let len2 = ab.length_squared().max(1e-3);
-        let steps = (len2.sqrt() / (Self::CELL * 0.5)).ceil().max(1.0) as i32;
-        let mut last = (i32::MAX, i32::MAX);
-        for i in 0..=steps {
-            let p = a + (b - a) * (i as f32 / steps as f32);
-            let cell = ((p.x / Self::CELL).floor() as i32, (p.y / Self::CELL).floor() as i32);
-            if cell == last {
-                continue;
-            }
-            last = cell;
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let Some(list) = self.cells.get(&(cell.0 + dx, cell.1 + dy)) else { continue };
-                    for (_, c) in list {
-                        let t = ((glam::Vec2::new(c.x, c.y) - a.truncate()).dot(ab) / len2).clamp(0.0, 1.0);
-                        let q = a + (b - a) * t;
-                        let (ox, oy) = (q.x - c.x, q.y - c.y);
-                        if ox * ox + oy * oy < c.radius * c.radius && q.z < c.top {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// Obstacle haut (≥ `min_top`) le plus proche de `at`, à `reach` au plus.
-    fn nearest_tall(&self, at: Vec3, reach: f32, min_top: f32) -> Option<crate::scenery::Collider> {
-        let span = (reach / Self::CELL).ceil() as i32;
-        let (cx, cy) = ((at.x / Self::CELL).floor() as i32, (at.y / Self::CELL).floor() as i32);
-        let mut best: Option<(f32, crate::scenery::Collider)> = None;
-        for dy in -span..=span {
-            for dx in -span..=span {
-                let Some(list) = self.cells.get(&(cx + dx, cy + dy)) else { continue };
-                for (_, c) in list {
-                    let d = ((c.x - at.x).powi(2) + (c.y - at.y).powi(2)).sqrt();
-                    if d <= reach && c.top >= min_top && best.map_or(true, |(b, _)| d < b) {
-                        best = Some((d, *c));
-                    }
-                }
-            }
-        }
-        best.map(|(_, c)| c)
-    }
-
-    /// Repousse horizontalement un corps hors des obstacles qu'il
-    /// pénètre et annule sa vitesse vers l'obstacle (il glisse le long).
-    fn push_out(&self, origin: &mut Vec3, velocity: &mut Vec3) {
-        if self.cells.is_empty() {
-            return;
-        }
-        let (cx, cy) = (
-            (origin.x / Self::CELL).floor() as i32,
-            (origin.y / Self::CELL).floor() as i32,
-        );
-        // Pieds du joueur (l'origine est 24u au-dessus du sol).
-        let feet = origin.z - 24.0;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let Some(list) = self.cells.get(&(cx + dx, cy + dy)) else { continue };
-                for (_, c) in list {
-                    if feet >= c.top {
-                        continue; // au-dessus de l'obstacle
-                    }
-                    let (ox, oy) = (origin.x - c.x, origin.y - c.y);
-                    let min = c.radius + Self::BODY_RADIUS;
-                    let d2 = ox * ox + oy * oy;
-                    if d2 >= min * min {
-                        continue;
-                    }
-                    let d = d2.sqrt();
-                    let (nx, ny) = if d > 1e-3 { (ox / d, oy / d) } else { (1.0, 0.0) };
-                    origin.x = c.x + nx * min;
-                    origin.y = c.y + ny * min;
-                    let into = velocity.x * nx + velocity.y * ny;
-                    if into < 0.0 {
-                        velocity.x -= nx * into;
-                        velocity.y -= ny * into;
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Île de la Réunion procédurale, calée sur les POI réels — utilisée
@@ -26870,6 +26731,7 @@ fn draw_netvr_status(
     mode: &crate::net::NetMode,
     vr_on: bool,
     rtt_ms: Option<u32>,
+    stage: Option<&crate::net::ClientStage>,
 ) {
     use crate::logo::palette;
 
@@ -26895,6 +26757,15 @@ fn draw_netvr_status(
                 format!("HOST {bind_addr}"),
                 [palette::ORANGE[0] * 0.55, palette::ORANGE[1] * 0.35, 0.08, 0.80],
             ),
+            crate::net::NetMode::Client { server_addr }
+                if matches!(stage, Some(crate::net::ClientStage::Failed(_))) =>
+            {
+                let why = match stage {
+                    Some(crate::net::ClientStage::Failed(why)) => why.as_str(),
+                    _ => "",
+                };
+                (format!("NET  {server_addr}  {why}"), [0.60, 0.12, 0.10, 0.90])
+            }
             crate::net::NetMode::Client { server_addr } => {
                 let ping = rtt_ms
                     .map(|ms| format!("  {ms}ms"))

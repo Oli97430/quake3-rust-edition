@@ -20,6 +20,7 @@ mod menu;
 #[allow(dead_code)]
 mod net;
 mod scenery;
+mod solids;
 mod vr;
 
 use anyhow::{Context, Result};

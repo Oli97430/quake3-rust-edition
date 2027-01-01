@@ -195,6 +195,8 @@ pub struct ClientState {
     /// nouvelle baseline toutes les `FULL_SNAPSHOT_INTERVAL` ticks
     /// (cf. server.rs) — on l'écrase à chaque arrivée.
     last_full_baseline: Option<Snapshot>,
+    /// Deltas jetés faute de la bonne baseline (paquet full perdu).
+    pub deltas_dropped: u32,
     /// Scheduler 60 Hz pour l'envoi des UserCmd.
     send_accum: f32,
     /// Time référence pour calculer `delta_ms` de chaque UserCmd. Passé
@@ -234,6 +236,7 @@ impl ClientState {
             my_slot: None,
             latest_snapshot: None,
             last_full_baseline: None,
+            deltas_dropped: 0,
             send_accum: 0.0,
             last_cmd_at: None,
             last_handshake_send: None,
@@ -489,6 +492,7 @@ impl ClientState {
                     if delta.baseline_server_time != baseline.server_time {
                         // Désynchro : le serveur croit qu'on a une autre
                         // baseline. On attend le prochain full (cycle 1 s).
+                        self.deltas_dropped += 1;
                         debug!(
                             "net/client: delta baseline_time={} ≠ notre full {}, drop",
                             delta.baseline_server_time, baseline.server_time

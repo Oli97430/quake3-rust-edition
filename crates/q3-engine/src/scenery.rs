@@ -1243,6 +1243,23 @@ impl Generator {
         ((0.04 + 0.50 * self.forest_at(x, y)) * thin / 0.54).powf(0.8)
     }
 
+    /// Obstacles seuls du secteur `(cx, cy)` de `tier` : les mêmes que
+    /// ceux de [`Self::sector`], sans préparer les objets à afficher.
+    pub fn sector_colliders(&self, tier: Tier, cx: i32, cy: i32) -> Vec<Collider> {
+        let n = tier.sites();
+        let mut out = Vec::new();
+        for j in cy * n..(cy + 1) * n {
+            for i in cx * n..(cx + 1) * n {
+                let Some((site, mut rng)) = self.site(tier, i, j) else { continue };
+                let Some(p) = self.place(tier, &site, &mut rng) else { continue };
+                if let Some((radius, height)) = p.solid {
+                    out.push(Collider { x: site.x, y: site.y, radius, top: site.z + height });
+                }
+            }
+        }
+        out
+    }
+
     /// Génère le secteur `(cx, cy)` de `tier`.
     pub fn sector(&self, tier: Tier, cx: i32, cy: i32) -> SectorContent {
         let size = tier.sector_size();

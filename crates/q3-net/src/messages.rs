@@ -28,8 +28,9 @@
 //!
 //! ## Versionning
 //!
-//! [`PROTOCOL_VERSION`] est négocié dans le `userinfo` du paquet `connect`
-//! OOB. Les versions divergentes refusent la connexion plutôt que d'inter-
+//! [`PROTOCOL_VERSION`] est annoncé par le client dans le `userinfo` du
+//! paquet `connect` et par le serveur dans `connectResponse` (cf.
+//! `handshake`). Les versions divergentes refusent la connexion plutôt que d'inter-
 //! préter du flux mal cadré — un mismatch silencieux donne des comportements
 //! impossible à débugger en prod.
 
@@ -39,7 +40,10 @@ use q3_common::Error;
 /// Numéro de version du protocole applicatif. Incrémenter à toute
 /// modification non-rétrocompatible des structures ci-dessous (ajout de
 /// champ, changement d'enum, etc.).
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// 2 : match Battle Royale dans les snapshots, véhicules, touche d'action,
+/// obstacles de l'île simulés par le serveur.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Tag de paquet client → serveur (batch de `UserCmd`).
 pub const TAG_CLIENT_PACKET: u8 = 1;
@@ -69,7 +73,10 @@ pub const MAX_ENTITIES_PER_SNAPSHOT: usize = 256;
 /// quelques dizaines d'items ; 512 est large. Borne le `Vec::with_capacity`
 /// alimenté par un compteur u16 réseau non fiable (sinon un en-tête forgé
 /// force une préallocation de ~256 Ko par paquet).
-pub const MAX_PICKUPS_PER_SNAPSHOT: usize = 512;
+///
+/// Un match Battle Royale sur l'île entière compte jusqu'à 212 camps de
+/// 8 états (caisse + 7 objets), plus les objets de la carte.
+pub const MAX_PICKUPS_PER_SNAPSHOT: usize = 2048;
 
 // ---------------------------------------------------------------------------
 // Boutons du joueur (bitset)
@@ -129,6 +136,11 @@ pub struct UserCmd {
 }
 
 impl UserCmd {
+    /// La même commande sans aucune action ni déplacement (joueur mort).
+    pub fn idle(self) -> Self {
+        Self { forward: 0, side: 0, up: 0, buttons: 0, ..self }
+    }
+
     /// Taille d'une `UserCmd` sur le fil, en octets.
     pub const WIRE_SIZE: usize = 4 + 3 + 2 + 6 + 1 + 1;
 
@@ -596,6 +608,10 @@ pub struct BrMatchInfo {
 
 impl BrMatchInfo {
     pub const WIRE_SIZE: usize = 8 + 4 + 4 + 4 + 2 + 1;
+    /// Bornes acceptées : le client dimensionne son match dessus, un
+    /// serveur malveillant ne doit pas pouvoir le faire exploser.
+    pub const MAX_BOTS: u16 = 400;
+    pub const MAX_EXTENT: f32 = 1_000_000.0;
 
     fn write(&self, buf: &mut BytesMut) {
         buf.put_f32_le(self.center[0]);
@@ -619,7 +635,11 @@ impl BrMatchInfo {
             bots: cur.get_u16_le(),
             island: cur.get_u8() != 0,
         };
-        if !(info.center[0].is_finite() && info.center[1].is_finite() && info.radius.is_finite() && info.radius > 0.0) {
+        // (Les comparaisons écartent aussi les NaN.)
+        let inside = |v: f32| v.abs() <= Self::MAX_EXTENT;
+        if !(inside(info.center[0]) && inside(info.center[1]) && inside(info.radius) && info.radius > 0.0)
+            || info.bots > Self::MAX_BOTS
+        {
             return Err(Error::Network("BrMatchInfo invalide".into()));
         }
         Ok(info)
@@ -716,6 +736,13 @@ impl Snapshot {
                 "Snapshot: trop de joueurs ({} > {})",
                 self.players.len(),
                 MAX_PLAYERS_PER_SNAPSHOT
+            )));
+        }
+        if self.pickups.len() > MAX_PICKUPS_PER_SNAPSHOT {
+            return Err(Error::Network(format!(
+                "Snapshot: trop d'objets ({} > {})",
+                self.pickups.len(),
+                MAX_PICKUPS_PER_SNAPSHOT
             )));
         }
         if self.entities.len() > MAX_ENTITIES_PER_SNAPSHOT {
@@ -1499,6 +1526,19 @@ mod br_info_tests {
         let at = bad.len() - BrMatchInfo::WIRE_SIZE + 8;
         bad[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(Snapshot::decode(&bad).is_err());
+        // Nombre de bots démesuré : refusé aussi.
+        let wild = Snapshot { br: Some(BrMatchInfo { bots: 65_535, ..info }), ..Default::default() };
+        assert!(Snapshot::decode(&wild.encode().unwrap()).is_err());
+    }
+
+    /// Toutes les caisses d'un match sur l'île pillées : le snapshot passe.
+    #[test]
+    fn fully_looted_island_fits_in_a_snapshot() {
+        let pickups = (0..212 * 8).map(|i| PickupState { id: i, available: 0 }).collect::<Vec<_>>();
+        let snap = Snapshot { pickups, ..Default::default() };
+        assert_eq!(Snapshot::decode(&snap.encode().unwrap()).unwrap().pickups.len(), 212 * 8);
+        let too_many = vec![PickupState { id: 0, available: 0 }; MAX_PICKUPS_PER_SNAPSHOT + 1];
+        assert!(Snapshot { pickups: too_many, ..Default::default() }.encode().is_err());
     }
 }
 
