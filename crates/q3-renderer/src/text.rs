@@ -1,66 +1,38 @@
-//! Overlay texte 2D : console, HUD, debug.
+//! Dessin 2D de l'interface : texte, icônes, panneaux, traits et arcs.
 //!
-//! La source typographique reste `font8x8` (bitmap 8×8 par glyphe, domaine
-//! public Marcel Sondaar) — c'est léger et zéro-dépendance.  Par contre le
-//! rendu a été modernisé : au lieu d'échantillonner directement le bitmap
-//! au point nearest (→ pixels carrés horribles quand on scale à HUD_SCALE=2
-//! voire 4), on le **convertit en champ de distance signé approximatif**
-//! au démarrage.
-//!
-//! Pipeline d'atlas :
-//!
-//! 1. Chaque glyphe est suréchantillonné à `GLYPH_HIRES` px (chaque pixel
-//!    bitmap = un bloc `UPSCALE×UPSCALE` dans l'atlas hi-res).
-//! 2. Une carte de distance euclidienne est calculée par le "8-SSEDT" à
-//!    deux passes (Felzenszwalb/Huttenlocher 2012, variante discrète) :
-//!    distance à l'intérieur des glyphes (positif) et à l'extérieur
-//!    (négatif), normalisée en `[0,1]` avec 0.5 = bord.
-//! 3. Le fragment shader fait `smoothstep(0.48, 0.52, sdf)` pour obtenir
-//!    un bord propre et antialiasé à **n'importe quelle taille**.  En
-//!    bonus, on peut tracer un halo/outline en un deuxième smoothstep
-//!    plus large — utile pour lire le HUD sur fond clair.
-//!
-//! Comparé au rendu nearest-neighbor d'origine : les lettres restent
-//! nettes même scalées à ×4, les bords sont lissés, la console respire.
-//! Aucune dépendance supplémentaire, tout est calculé au startup (~2 ms).
+//! Tout est vectoriel : les signes viennent de `glyphs`, les formes sont
+//! calculées dans le shader à partir de leurs dimensions.
 
 use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
-const ATLAS_COLS: u32 = 16;
-const ATLAS_ROWS: u32 = 16;
-/// Taille "cellule logique" que l'API exportée annonce pour layouter :
-/// on garde 8×8 pour rester compatible avec toutes les métriques HUD
-/// existantes (`char_w = 8.0 * HUD_SCALE` etc.).
-const GLYPH_W: u32 = 8;
-const GLYPH_H: u32 = 8;
-/// Upscale appliqué lors de la génération de l'atlas SDF.  4× donne un
-/// rayon de lissage suffisant pour que `smoothstep` ait ~2 texels de
-/// transition même quand on affiche à la taille native.
-const UPSCALE: u32 = 4;
-const GLYPH_HIRES_W: u32 = GLYPH_W * UPSCALE;
-const GLYPH_HIRES_H: u32 = GLYPH_H * UPSCALE;
-/// Padding en texels hi-res autour de chaque glyphe dans sa cellule.
-/// Indispensable pour que la SDF d'un glyphe ne "bave" pas sur les
-/// voisins dans l'atlas — le DT calcule la distance au bord le plus
-/// proche sans tenir compte des frontières de cellule.  `PAD ≥ SDF_RADIUS`
-/// garantit qu'aucun halo ne franchira vers la case suivante.
-const PAD: u32 = 8;
-const CELL_W: u32 = GLYPH_HIRES_W + 2 * PAD;
-const CELL_H: u32 = GLYPH_HIRES_H + 2 * PAD;
-const ATLAS_W: u32 = ATLAS_COLS * CELL_W;
-const ATLAS_H: u32 = ATLAS_ROWS * CELL_H;
-/// Demi-rayon (en texels hi-res) de la plage sur laquelle on encode la
-/// SDF avant clamp à 0/255.  Plus grand = outline plus épais possible
-/// mais transitions plus douces (moins nettes).  8 texels ≈ 2 pixels du
-/// bitmap source → bon compromis.  Doit rester ≤ PAD.
-const SDF_RADIUS: i32 = 6;
+use crate::glyphs::{Glyph, Icon};
 
-/// Capacité max du vertex buffer dynamique (en vertices). 6 vertices par
-/// quad, donc ≈ 5300 glyphes par frame. Large de quoi tenir la console +
-/// HUD.
-const MAX_VERTICES: u32 = 32 * 1024;
+const ATLAS_COLS: u32 = 16;
+const ATLAS_ROWS: u32 = 8;
+/// Texels par unité de dessin, marge autour de la case, portée du champ.
+const TEXELS: u32 = 8;
+const PAD: f32 = 1.25;
+const RANGE: f32 = 1.0;
+const CELL: u32 = 84; // (8 + 2 × PAD) × TEXELS
+const ATLAS_W: u32 = ATLAS_COLS * CELL;
+const ATLAS_H: u32 = ATLAS_ROWS * CELL;
+/// Blanc entre deux lettres du texte à chasse variable, et espace.
+const TRACKING: f32 = 0.95;
+const SPACE: f32 = 3.4;
+
+const MAX_VERTICES: u32 = 64 * 1024;
+
+/// Nature d'un sommet (mêmes valeurs que dans `text.wgsl`).
+mod kind {
+    pub const SOLID: u32 = 0;
+    pub const GLYPH: u32 = 1;
+    pub const BOX: u32 = 2;
+    pub const BEVEL: u32 = 3;
+    pub const ARC: u32 = 4;
+    pub const SOFT: u32 = 5;
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -68,13 +40,17 @@ struct TextVertex {
     position: [f32; 2],
     uv: [f32; 2],
     color: [f32; 4],
+    params: [f32; 4],
+    kind: u32,
 }
 
 impl TextVertex {
-    const ATTRIBS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+    const ATTRIBS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
         0 => Float32x2,
         1 => Float32x2,
         2 => Float32x4,
+        3 => Float32x4,
+        4 => Uint32,
     ];
     const fn layout() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
@@ -85,17 +61,55 @@ impl TextVertex {
     }
 }
 
+/// Panneau : coins arrondis ou biseautés, dégradé vertical, bordure.
+#[derive(Debug, Clone, Copy)]
+pub struct Panel {
+    pub radius: f32,
+    /// Coins haut-gauche et bas-droit coupés à 45° au lieu d'arrondis.
+    pub bevel: bool,
+    pub top: [f32; 4],
+    pub bottom: [f32; 4],
+    pub border: [f32; 4],
+    pub border_width: f32,
+}
+
+impl Panel {
+    pub fn flat(radius: f32, color: [f32; 4]) -> Self {
+        Self { radius, bevel: false, top: color, bottom: color, border: [0.0; 4], border_width: 0.0 }
+    }
+}
+
 pub struct TextRenderer {
     queue: Arc<wgpu::Queue>,
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     vertex_buffer: wgpu::Buffer,
-    /// Accumule les vertices émis entre deux `flush`.
     cpu: Vec<TextVertex>,
-    /// Dimensions du framebuffer courant — utilisées pour convertir pixels
-    /// → NDC.
+    /// Bords de l'encre de chaque signe (texte à chasse variable).
+    extents: [Option<(f32, f32)>; 128],
     fb_w: f32,
     fb_h: f32,
+    /// Pixels par unité : tout ce qui est émis est agrandi d'autant.
+    zoom: f32,
+}
+
+/// Atlas des champs de distance (0,5 = bord du trait) et encombrements.
+fn build_atlas() -> (Vec<u8>, [Option<(f32, f32)>; 128]) {
+    let mut atlas = vec![0u8; (ATLAS_W * ATLAS_H) as usize];
+    let mut extents = [None; 128];
+    for code in 0..128u32 {
+        let Some(glyph) = Glyph::new(code as u8) else { continue };
+        extents[code as usize] = Some(glyph.extent());
+        let (ox, oy) = (code % ATLAS_COLS * CELL, code / ATLAS_COLS * CELL);
+        for y in 0..CELL {
+            for x in 0..CELL {
+                let at = |v: u32| (v as f32 + 0.5) / TEXELS as f32 - PAD;
+                let d = glyph.distance(at(x), at(y)) / RANGE;
+                atlas[((oy + y) * ATLAS_W + ox + x) as usize] = ((d * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+    (atlas, extents)
 }
 
 impl TextRenderer {
@@ -104,105 +118,7 @@ impl TextRenderer {
         queue: Arc<wgpu::Queue>,
         surface_format: wgpu::TextureFormat,
     ) -> Self {
-        // --- étape 1 : masque binaire hi-res (chaque pixel du bitmap 8×8
-        // devient un bloc `UPSCALE×UPSCALE` d'opacité 1 ou 0) ---
-        let w = ATLAS_W as usize;
-        let h = ATLAS_H as usize;
-        let mut mask = vec![false; w * h];
-        for code in 0u8..=127u8 {
-            let Some(bitmap) = ascii_glyph(code) else { continue };
-            let gx = (code as u32) % ATLAS_COLS;
-            let gy = (code as u32) / ATLAS_COLS;
-            // Origine du glyphe dans sa cellule = coin haut-gauche + PAD.
-            let ox = gx * CELL_W + PAD;
-            let oy = gy * CELL_H + PAD;
-            for (row, bits) in bitmap.iter().enumerate() {
-                for col in 0..GLYPH_W {
-                    let set = (bits >> col) & 1 != 0;
-                    if !set {
-                        continue;
-                    }
-                    // Bloc de UPSCALE×UPSCALE pixels, et on applique un
-                    // léger "smoothing" sur les diagonales inspiré du
-                    // scale2x : si les voisins bit-à-bit de gauche/droite
-                    // et haut/bas sont tous deux éteints, on biseaute le
-                    // coin du bloc en ne remplissant pas le pixel de coin.
-                    // Ça arrondit très subtilement les angles à 45° du
-                    // bitmap, ce que la SDF amplifie en lisse continu.
-                    let bx = ox + col * UPSCALE;
-                    let by = oy + (row as u32) * UPSCALE;
-                    let bit = |dr: i32, dc: i32| -> bool {
-                        let r = row as i32 + dr;
-                        let c = col as i32 + dc;
-                        if !(0..GLYPH_H as i32).contains(&r) {
-                            return false;
-                        }
-                        if !(0..GLYPH_W as i32).contains(&c) {
-                            return false;
-                        }
-                        (bitmap[r as usize] >> c) & 1 != 0
-                    };
-                    let top = bit(-1, 0);
-                    let bot = bit(1, 0);
-                    let lft = bit(0, -1);
-                    let rgt = bit(0, 1);
-                    for py in 0..UPSCALE {
-                        for px in 0..UPSCALE {
-                            // Coins : on enlève le pixel du coin si ni
-                            // l'horizontal ni le vertical voisin ne sont
-                            // allumés → le bitmap forme un angle isolé à
-                            // 45° qui bénéficie d'un léger chanfrein.
-                            let top_edge = py == 0;
-                            let bot_edge = py == UPSCALE - 1;
-                            let lft_edge = px == 0;
-                            let rgt_edge = px == UPSCALE - 1;
-                            let skip = (top_edge && lft_edge && !top && !lft)
-                                || (top_edge && rgt_edge && !top && !rgt)
-                                || (bot_edge && lft_edge && !bot && !lft)
-                                || (bot_edge && rgt_edge && !bot && !rgt);
-                            if skip {
-                                continue;
-                            }
-                            let x = (bx + px) as usize;
-                            let y = (by + py) as usize;
-                            mask[y * w + x] = true;
-                        }
-                    }
-                }
-            }
-        }
-        // Case (15,15) = brush rectangle plein.  On remplit la cellule
-        // ENTIÈRE (pas juste la zone glyphe) pour que peu importe l'UV
-        // échantillonné à l'intérieur de la case, le pixel soit "deep
-        // inside" → SDF = 1.0 → alpha = 1.0 (rect opaque propre sans
-        // bords transparents).
-        for row in 0..CELL_H {
-            for col in 0..CELL_W {
-                let x = (15 * CELL_W + col) as usize;
-                let y = (15 * CELL_H + row) as usize;
-                mask[y * w + x] = true;
-            }
-        }
-
-        // --- étape 2 : SDF par la "chamfer distance transform" (approx
-        // euclidienne, 2 passes avec kernel 3×3 pondéré 3/4).  C'est 10x
-        // plus rapide que du 8-SSEDT exact pour un résultat visuellement
-        // indiscernable à UPSCALE=4.
-        let inside = distance_transform(&mask, w, h, true);
-        let outside = distance_transform(&mask, w, h, false);
-
-        // Encodage R8 : 0.5 = bord, +1 = intérieur profond, 0 = extérieur
-        // profond.  On compresse [-SDF_RADIUS, +SDF_RADIUS] → [0,255].
-        let radius = SDF_RADIUS as f32;
-        let atlas: Vec<u8> = (0..w * h)
-            .map(|i| {
-                // Distance signée : positive dedans, négative dehors.
-                let d = if mask[i] { inside[i] } else { -outside[i] };
-                let t = (d / radius).clamp(-1.0, 1.0) * 0.5 + 0.5;
-                (t * 255.0).round().clamp(0.0, 255.0) as u8
-            })
-            .collect();
-
+        let (atlas, extents) = build_atlas();
         let atlas_tex = device.create_texture_with_data(
             &queue,
             &wgpu::TextureDescriptor {
@@ -332,197 +248,189 @@ impl TextRenderer {
             bind_group,
             vertex_buffer,
             cpu: Vec::with_capacity(4096),
+            extents,
             fb_w: 1.0,
             fb_h: 1.0,
+            zoom: 1.0,
         }
     }
 
-    /// Doit être appelé à chaque frame avant d'émettre des quads.
     pub fn begin_frame(&mut self, fb_w: u32, fb_h: u32) {
         self.fb_w = fb_w.max(1) as f32;
         self.fb_h = fb_h.max(1) as f32;
         self.cpu.clear();
     }
 
-    /// Émet un rectangle plein (utile pour le fond de la console). On
-    /// échantillonne la case (15,15) de l'atlas qu'on sait remplie en
-    /// blanc (cf. constructeur) ; `color.a * 1.0` donne l'opacité voulue.
-    pub fn push_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
-        let x0 = self.px_to_ndc_x(x);
-        let y0 = self.px_to_ndc_y(y);
-        let x1 = self.px_to_ndc_x(x + w);
-        let y1 = self.px_to_ndc_y(y + h);
-        // Centre de la cellule (15,15) : U = (15*CELL_W + CELL_W/2) / ATLAS_W.
-        let u = (15.0 * CELL_W as f32 + CELL_W as f32 * 0.5) / ATLAS_W as f32;
-        let v = (15.0 * CELL_H as f32 + CELL_H as f32 * 0.5) / ATLAS_H as f32;
-        self.push_quad([x0, y0], [x1, y1], [u, v], [u, v], color);
+    pub fn zoom(&self) -> f32 {
+        self.zoom
     }
 
-    /// Écrit `text` à la position pixel `(x, y)` (origine : coin haut-gauche
-    /// de la fenêtre). `scale` multiplie la taille native 8×8 (scale=2 → 16×16).
-    pub fn push_text(&mut self, x: f32, y: f32, scale: f32, color: [f32; 4], text: &str) {
-        let gw = GLYPH_W as f32 * scale;
-        let gh = GLYPH_H as f32 * scale;
-        let mut cx = x;
-        // UV unitaire d'un pixel hi-res dans l'atlas (pour placer les bords
-        // de l'UV-rect pile sur les bords du glyphe hi-res intérieur).
-        let tex_w = ATLAS_W as f32;
-        let tex_h = ATLAS_H as f32;
-        for ch in text.chars() {
-            let code = if ch.is_ascii() { ch as u32 } else { b'?' as u32 };
-            // Espace : on avance juste.
-            if code == b' ' as u32 {
-                cx += gw;
-                continue;
-            }
-            let gx = code % ATLAS_COLS;
-            let gy = code / ATLAS_COLS;
-            // UV rect = sous-région "glyphe" dans la cellule (exclut PAD),
-            // en coordonnées normalisées.
-            let ox = gx * CELL_W + PAD;
-            let oy = gy * CELL_H + PAD;
-            let u0 = ox as f32 / tex_w;
-            let v0 = oy as f32 / tex_h;
-            let u1 = (ox + GLYPH_HIRES_W) as f32 / tex_w;
-            let v1 = (oy + GLYPH_HIRES_H) as f32 / tex_h;
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom.max(0.05);
+    }
 
-            let x0 = self.px_to_ndc_x(cx);
-            let y0 = self.px_to_ndc_y(y);
-            let x1 = self.px_to_ndc_x(cx + gw);
-            let y1 = self.px_to_ndc_y(y + gh);
-            self.push_quad([x0, y0], [x1, y1], [u0, v0], [u1, v1], color);
-            cx += gw;
+    /// Rectangle plein, coin haut-gauche, en pixels.
+    pub fn push_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+        let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        self.quad(corners, [[0.0; 2]; 4], [color; 4], [0.0; 4], kind::SOLID);
+    }
+
+    /// Quadrilatère plein, une couleur par sommet (haut-gauche puis sens
+    /// horaire) : dégradés libres, triangles si deux sommets coïncident.
+    pub fn push_quad(&mut self, corners: [[f32; 2]; 4], colors: [[f32; 4]; 4]) {
+        self.quad(corners, [[0.0; 2]; 4], colors, [0.0; 4], kind::SOLID);
+    }
+
+    /// Panneau vectoriel (cf. `Panel`).
+    pub fn push_panel(&mut self, x: f32, y: f32, w: f32, h: f32, p: &Panel) {
+        let k = if p.bevel { kind::BEVEL } else { kind::BOX };
+        let r = p.radius.min(w * 0.5).min(h * 0.5);
+        self.shape([x, y, w, h], 1.0, [p.top, p.bottom], [w * 0.5, h * 0.5, r, 0.0], k);
+        if p.border_width > 0.0 {
+            self.shape([x, y, w, h], 1.0, [p.border; 2], [w * 0.5, h * 0.5, r, p.border_width], k);
         }
     }
 
-    /// Uploade les vertices au GPU et dessine dans la passe courante.
+    /// Halo diffus autour d'un rectangle, qui s'éteint en `spread` pixels.
+    pub fn push_glow(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, spread: f32, color: [f32; 4]) {
+        self.shape([x, y, w, h], spread, [color; 2], [w * 0.5, h * 0.5, radius, spread], kind::SOFT);
+    }
+
+    /// Arc de cercle aux bouts ronds ; angles en radians, y vers le bas.
+    pub fn push_arc(&mut self, cx: f32, cy: f32, radius: f32, thickness: f32, from: f32, to: f32, color: [f32; 4]) {
+        let params = [radius, thickness * 0.5, (from + to) * 0.5, (to - from).abs() * 0.5];
+        self.shape([cx, cy, 0.0, 0.0], radius + thickness, [color; 2], params, kind::ARC);
+    }
+
+    /// Trait aux bouts ronds.
+    pub fn push_line(&mut self, a: [f32; 2], b: [f32; 2], thickness: f32, color: [f32; 4]) {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = dx.hypot(dy).max(1e-3);
+        let (ux, uy) = (dx / len, dy / len);
+        let half = [len * 0.5 + thickness * 0.5, thickness * 0.5];
+        let (cx, cy) = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5);
+        let local = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]].map(|s: [f32; 2]| [s[0] * (half[0] + 1.0), s[1] * (half[1] + 1.0)]);
+        let corners = local.map(|l| [cx + l[0] * ux - l[1] * uy, cy + l[0] * uy + l[1] * ux]);
+        self.quad(corners, local, [color; 4], [half[0], half[1], half[1], 0.0], kind::BOX);
+    }
+
+    /// Texte à chasse fixe : chaque signe occupe `8 × scale` pixels.
+    pub fn push_text(&mut self, x: f32, y: f32, scale: f32, color: [f32; 4], text: &str) {
+        for (i, ch) in text.chars().enumerate() {
+            self.glyph(code_of(ch), x + i as f32 * 8.0 * scale, y, scale, color, 0.0, 0.55);
+        }
+    }
+
+    /// Texte à chasse variable ; `weight` de 0 (normal) à 0,2 (gras).
+    pub fn push_label(&mut self, x: f32, y: f32, scale: f32, color: [f32; 4], weight: f32, text: &str) {
+        let mut at = x;
+        for ch in text.chars() {
+            let code = code_of(ch);
+            if let Some((left, right)) = self.extents[code as usize] {
+                self.glyph(code, at - left * scale, y, scale, color, weight, 0.35);
+                at += (right - left + TRACKING) * scale;
+            } else {
+                at += SPACE * scale;
+            }
+        }
+    }
+
+    /// Largeur en pixels de `text` dessiné par `push_label`.
+    pub fn label_width(&self, scale: f32, text: &str) -> f32 {
+        let advance = |ch| self.extents[code_of(ch) as usize].map_or(SPACE, |(l, r)| r - l + TRACKING);
+        (text.chars().map(advance).sum::<f32>() - TRACKING).max(0.0) * scale
+    }
+
+    /// Icône centrée en `(cx, cy)`, tournée de `angle` radians (sens horaire).
+    pub fn push_icon(&mut self, icon: Icon, cx: f32, cy: f32, size: f32, angle: f32, color: [f32; 4]) {
+        let (s, c) = angle.sin_cos();
+        let half = (4.0 + PAD) * size / 8.0;
+        let corners = [[-half, -half], [half, -half], [half, half], [-half, half]]
+            .map(|p: [f32; 2]| [cx + p[0] * c - p[1] * s, cy + p[0] * s + p[1] * c]);
+        self.quad(corners, cell_uv(icon as u8), [color; 4], [0.0, 0.35, 0.0, 0.0], kind::GLYPH);
+    }
+
+    /// Efface les primitives déjà émises pour cette frame.
+    pub fn clear(&mut self) {
+        self.cpu.clear();
+    }
+
     pub fn flush<'a>(&'a mut self, pass: &mut wgpu::RenderPass<'a>) {
         if self.cpu.is_empty() {
             return;
         }
-        let max = MAX_VERTICES as usize;
-        if self.cpu.len() > max {
-            self.cpu.truncate(max);
-        }
-        self.queue
-            .write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.cpu));
+        self.cpu.truncate(MAX_VERTICES as usize);
+        self.queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.cpu));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.draw(0..self.cpu.len() as u32, 0..1);
     }
 
-    // ---------------- helpers ----------------
-
-    fn px_to_ndc_x(&self, x: f32) -> f32 {
-        (x / self.fb_w) * 2.0 - 1.0
+    #[allow(clippy::too_many_arguments)]
+    fn glyph(&mut self, code: u8, x: f32, y: f32, scale: f32, color: [f32; 4], weight: f32, halo: f32) {
+        if self.extents[code as usize].is_none() {
+            return;
+        }
+        let (a, b) = (-PAD * scale, (8.0 + PAD) * scale);
+        let corners = [[x + a, y + a], [x + b, y + a], [x + b, y + b], [x + a, y + b]];
+        self.quad(corners, cell_uv(code), [color; 4], [weight, halo, 0.0, 0.0], kind::GLYPH);
     }
-    fn px_to_ndc_y(&self, y: f32) -> f32 {
-        // y=0 en haut, y=fb_h en bas. NDC y=+1 en haut.
-        1.0 - (y / self.fb_h) * 2.0
+
+    /// Forme calculée, dans un rectangle élargi de `margin` pixels.
+    fn shape(&mut self, [x, y, w, h]: [f32; 4], margin: f32, [top, bottom]: [[f32; 4]; 2], params: [f32; 4], k: u32) {
+        let (hw, hh) = (w * 0.5 + margin, h * 0.5 + margin);
+        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+        let local = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
+        self.quad(local.map(|l| [cx + l[0], cy + l[1]]), local, [top, top, bottom, bottom], params, k);
     }
 
-    fn push_quad(
-        &mut self,
-        a: [f32; 2],
-        b: [f32; 2],
-        uv_a: [f32; 2],
-        uv_b: [f32; 2],
-        color: [f32; 4],
-    ) {
-        // Deux triangles : (a.x,a.y) (b.x,a.y) (a.x,b.y)  puis  (b.x,a.y) (b.x,b.y) (a.x,b.y)
-        let v = [
-            TextVertex { position: [a[0], a[1]], uv: [uv_a[0], uv_a[1]], color },
-            TextVertex { position: [b[0], a[1]], uv: [uv_b[0], uv_a[1]], color },
-            TextVertex { position: [a[0], b[1]], uv: [uv_a[0], uv_b[1]], color },
-            TextVertex { position: [b[0], a[1]], uv: [uv_b[0], uv_a[1]], color },
-            TextVertex { position: [b[0], b[1]], uv: [uv_b[0], uv_b[1]], color },
-            TextVertex { position: [a[0], b[1]], uv: [uv_a[0], uv_b[1]], color },
-        ];
-        self.cpu.extend_from_slice(&v);
+    fn quad(&mut self, corners: [[f32; 2]; 4], uv: [[f32; 2]; 4], colors: [[f32; 4]; 4], params: [f32; 4], kind: u32) {
+        let z = self.zoom;
+        // Dimensions des formes en pixels (les deux derniers paramètres
+        // d'un arc sont des angles).
+        let (uz, params) = match kind {
+            kind::SOLID | kind::GLYPH => (1.0, params),
+            kind::ARC => (z, [params[0] * z, params[1] * z, params[2], params[3]]),
+            _ => (z, params.map(|p| p * z)),
+        };
+        let v: [TextVertex; 4] = std::array::from_fn(|i| TextVertex {
+            position: [corners[i][0] * z / self.fb_w * 2.0 - 1.0, 1.0 - corners[i][1] * z / self.fb_h * 2.0],
+            uv: uv[i].map(|u| u * uz),
+            color: colors[i],
+            params,
+            kind,
+        });
+        self.cpu.extend([v[0], v[1], v[2], v[0], v[2], v[3]]);
     }
 }
 
-// ---- Chamfer distance transform (approximation rapide euclidienne) ----
-//
-// Deux passes sur l'image (forward + backward) avec un noyau 3×3 où les
-// voisins orthogonaux comptent pour 1 et les diagonaux pour √2 ≈ 1.414.
-// Pour chaque pixel "foreground" (ou "background" selon le flag), on
-// calcule la distance au pixel "opposé" le plus proche.  Sortie en f32
-// (en texels hi-res).
-//
-// `inside = true` → distance aux bords depuis l'intérieur (mask == true).
-// `inside = false` → distance aux bords depuis l'extérieur (mask == false).
-fn distance_transform(mask: &[bool], w: usize, h: usize, inside: bool) -> Vec<f32> {
-    let big = 1e9_f32;
-    let mut d = vec![big; w * h];
-    // Init : les pixels du bord de transition sont à 0, les autres à +inf.
-    for y in 0..h {
-        for x in 0..w {
-            let here = mask[y * w + x];
-            // Si on cherche la distance "dedans → bord", alors les pixels
-            // "dehors" (mask == false) sont nos ancres (distance 0).  Et
-            // vice-versa.  Sinon on met `big`.
-            let anchor = if inside { !here } else { here };
-            if anchor {
-                d[y * w + x] = 0.0;
-            }
-        }
-    }
-    let sqrt2 = std::f32::consts::SQRT_2;
-    // Pass avant (haut-gauche → bas-droite) — on relaxe avec les 4
-    // voisins déjà visités (NW, N, NE, W).
-    for y in 0..h {
-        for x in 0..w {
-            let here = d[y * w + x];
-            let mut best = here;
-            if y > 0 {
-                if x > 0 {
-                    best = best.min(d[(y - 1) * w + (x - 1)] + sqrt2);
-                }
-                best = best.min(d[(y - 1) * w + x] + 1.0);
-                if x + 1 < w {
-                    best = best.min(d[(y - 1) * w + (x + 1)] + sqrt2);
-                }
-            }
-            if x > 0 {
-                best = best.min(d[y * w + (x - 1)] + 1.0);
-            }
-            d[y * w + x] = best;
-        }
-    }
-    // Pass arrière (bas-droite → haut-gauche) — relax avec les 4 voisins
-    // SE, S, SW, E.
-    for y in (0..h).rev() {
-        for x in (0..w).rev() {
-            let here = d[y * w + x];
-            let mut best = here;
-            if y + 1 < h {
-                if x + 1 < w {
-                    best = best.min(d[(y + 1) * w + (x + 1)] + sqrt2);
-                }
-                best = best.min(d[(y + 1) * w + x] + 1.0);
-                if x > 0 {
-                    best = best.min(d[(y + 1) * w + (x - 1)] + sqrt2);
-                }
-            }
-            if x + 1 < w {
-                best = best.min(d[y * w + (x + 1)] + 1.0);
-            }
-            d[y * w + x] = best;
-        }
-    }
-    d
+fn code_of(ch: char) -> u8 {
+    if ch.is_ascii() { ch as u8 } else { b'?' }
 }
 
-// --- utilitaire : retourne le bitmap 8×8 d'un code ASCII ----------------
-//
-// font8x8 expose `font8x8::legacy::BASIC_LEGACY` (ASCII 0x00..=0x7F) : une
-// table de 128 × 8 octets. Chaque octet = une ligne ; bit 0 = pixel gauche.
-fn ascii_glyph(code: u8) -> Option<[u8; 8]> {
-    let idx = code as usize;
-    if idx >= font8x8::legacy::BASIC_LEGACY.len() {
-        return None;
+fn cell_uv(code: u8) -> [[f32; 2]; 4] {
+    let (col, row) = (u32::from(code) % ATLAS_COLS, u32::from(code) / ATLAS_COLS);
+    let u = |c: u32| c as f32 / ATLAS_COLS as f32;
+    let v = |r: u32| r as f32 / ATLAS_ROWS as f32;
+    [[u(col), v(row)], [u(col + 1), v(row)], [u(col + 1), v(row + 1)], [u(col), v(row + 1)]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_cells_do_not_bleed_into_each_other() {
+        let (atlas, extents) = build_atlas();
+        assert!(extents[b'A' as usize].is_some() && extents[b' ' as usize].is_none());
+        for code in 0..128u32 {
+            let (ox, oy) = (code % ATLAS_COLS * CELL, code / ATLAS_COLS * CELL);
+            for k in 0..CELL {
+                for (x, y) in [(k, 0), (k, CELL - 1), (0, k), (CELL - 1, k)] {
+                    assert!(atlas[((oy + y) * ATLAS_W + ox + x) as usize] < 128, "signe {code}");
+                }
+            }
+        }
     }
-    Some(font8x8::legacy::BASIC_LEGACY[idx])
 }

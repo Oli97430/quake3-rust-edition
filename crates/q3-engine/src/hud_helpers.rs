@@ -19,9 +19,6 @@ use q3_renderer::Renderer;
 pub const COL_WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 pub const COL_GRAY: [f32; 4] = [0.75, 0.75, 0.75, 1.0];
 pub const COL_YELLOW: [f32; 4] = [1.0, 0.86, 0.2, 1.0];
-pub const COL_RED: [f32; 4] = [1.0, 0.25, 0.2, 1.0];
-pub const COL_CONSOLE_BG: [f32; 4] = [0.02, 0.02, 0.05, 0.85];
-pub const COL_CONSOLE_BORDER: [f32; 4] = [0.4, 0.4, 0.55, 0.9];
 
 /// Palette « moderne » HUD 2026 — panneaux semi-opaques anthracite avec
 /// liseré accent cyan électrique. Contraste calibré pour rester lisible
@@ -84,33 +81,6 @@ pub fn push_panel(r: &mut Renderer, x: f32, y: f32, w: f32, h: f32) {
     r.push_rect(x, y, w, h, COL_PANEL_BG);
     r.push_rect(x, y, w, 2.0, COL_PANEL_EDGE);
     r.push_rect(x, y + h - 1.0, w, 1.0, COL_PANEL_EDGE_DIM);
-}
-
-/// Barre horizontale avec dégradé linéaire (8 quartiers) entre `low_color`
-/// (ratio=0) et `high_color` (ratio=1). Pas un vrai dégradé GPU mais un
-/// escalier qui passe à l'œil sur 80-200 px de barre.
-#[allow(clippy::too_many_arguments)]
-pub fn push_bar_gradient(
-    r: &mut Renderer,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    ratio: f32,
-    low_color: [f32; 3],
-    high_color: [f32; 3],
-) {
-    r.push_rect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, [0.0, 0.0, 0.0, 0.65]);
-    r.push_rect(x, y, w, h, [0.10, 0.12, 0.16, 0.85]);
-    let fill_w = (w * ratio.clamp(0.0, 1.0)).max(0.0);
-    if fill_w < 0.5 {
-        return;
-    }
-    let r_c = low_color[0] + (high_color[0] - low_color[0]) * ratio;
-    let g_c = low_color[1] + (high_color[1] - low_color[1]) * ratio;
-    let b_c = low_color[2] + (high_color[2] - low_color[2]) * ratio;
-    r.push_rect(x, y, fill_w, h, [r_c, g_c, b_c, 0.95]);
-    r.push_rect(x, y, fill_w, 1.0, [1.0, 1.0, 1.0, 0.35]);
 }
 
 #[cfg(test)]

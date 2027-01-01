@@ -21,6 +21,16 @@ struct CameraUniform {
 
 @group(1) @binding(0) var lightmap_tex: texture_2d_array<f32>;
 @group(1) @binding(1) var lightmap_samp: sampler;
+// Grille de lumière de la map : couleur dirigée (a = 1 à l'air libre) et
+// direction vers la source dominante (cf. `light_volume.rs`).
+struct LightVolume {
+    origin: vec4<f32>,
+    scale: vec4<f32>,
+    half: vec4<f32>,
+};
+@group(1) @binding(2) var volume_color: texture_3d<f32>;
+@group(1) @binding(3) var volume_dir: texture_3d<f32>;
+@group(1) @binding(4) var<uniform> volume: LightVolume;
 
 @group(2) @binding(0) var diffuse_tex: texture_2d<f32>;
 @group(2) @binding(1) var diffuse_samp: sampler;
@@ -646,14 +656,132 @@ fn water_shade(
     return vec4<f32>(rgb, alpha * diffuse_base.a * in.color.a);
 }
 
+// Lumière d'une lightmap brute : relevée comme Q3, hautes lumières arrondies en
+// gardant la teinte. 62/255 donne 1 (cf. `lightmap::NEUTRAL`).
+fn baked_light(stored: vec3<f32>) -> vec3<f32> {
+    let raw = max(stored, vec3<f32>(0.014)); // aucun mur tout à fait noir
+    return raw * 6.0 / (1.0 + 1.9 * max(raw.r, max(raw.g, raw.b)));
+}
+
+// Hachage entier et bruit de valeur, pour le grain de près.
+fn grain_hash(p: vec2<f32>) -> f32 {
+    var h = bitcast<u32>(i32(p.x)) * 0x27d4eb2du ^ (bitcast<u32>(i32(p.y)) * 0x165667b1u + 0x9e3779b9u);
+    h = (h ^ (h >> 15u)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13u)) * 0xc2b2ae35u;
+    return f32((h ^ (h >> 16u)) >> 8u) / 16777216.0;
+}
+
+fn grain_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(grain_hash(i), grain_hash(i + vec2<f32>(1.0, 0.0)), u.x),
+        mix(grain_hash(i + vec2<f32>(0.0, 1.0)), grain_hash(i + vec2<f32>(1.0, 1.0)), u.x),
+        u.y,
+    );
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// ─── Relief et reflets des murs ────────────────────────────────────
+// Les textures d'origine sont plates, leurs creux et rebords sont peints.
+// On en tire une pente, éclairée par la source dominante du lieu.
+struct Relief {
+    normal: vec3<f32>,
+    // Facteur sur l'éclairage de la lightmap (1 = mur plat).
+    light: f32,
+    // Grain de matière, là où la texture est agrandie.
+    grain: f32,
+    // Reflet de la source (à multiplier par la lumière du lieu).
+    spec: vec3<f32>,
+};
+
+fn wall_relief(in: VsOut, base: vec3<f32>, gx: vec2<f32>, gy: vec2<f32>, dp1: vec3<f32>, dp2: vec3<f32>) -> Relief {
+    var out: Relief;
+    let n0 = normalize(in.normal);
+    out.normal = n0;
+    out.light = 1.0;
+    out.grain = 1.0;
+    out.spec = vec3<f32>(0.0);
+    let dims = vec2<f32>(textureDimensions(diffuse_tex));
+    // Taille d'un pixel de l'écran en texels : sous 1, la texture est agrandie.
+    let foot = max(length(gx * dims), length(gy * dims));
+    let e = max(foot, 1.0) / dims;
+    let fx = vec2<f32>(e.x, 0.0);
+    let fy = vec2<f32>(0.0, e.y);
+    var slope = vec2<f32>(
+        sqrt(luma(textureSampleGrad(diffuse_tex, diffuse_samp, in.tex_uv + fx, gx, gy).rgb))
+      - sqrt(luma(textureSampleGrad(diffuse_tex, diffuse_samp, in.tex_uv - fx, gx, gy).rgb)),
+        sqrt(luma(textureSampleGrad(diffuse_tex, diffuse_samp, in.tex_uv + fy, gx, gy).rgb))
+      - sqrt(luma(textureSampleGrad(diffuse_tex, diffuse_samp, in.tex_uv - fy, gx, gy).rgb)),
+    ) * 1.9;
+    let close = clamp(1.0 - foot * 1.4, 0.0, 1.0);
+    if (close > 0.0) {
+        let q = in.tex_uv * dims;
+        let a = grain_noise(q * 2.1);
+        let b = grain_noise(q * 5.3 + vec2<f32>(17.0, 5.0));
+        out.grain = 1.0 + ((a - 0.5) * 0.24 + (b - 0.5) * 0.18) * close;
+        slope = slope + vec2<f32>(a - 0.5, b - 0.5) * 0.28 * close;
+    }
+    slope = slope / max(1.0, length(slope) / 1.2);
+
+    let p2 = cross(dp2, n0);
+    let p1 = cross(n0, dp1);
+    let tang = p2 * gx.x + p1 * gy.x;
+    let bita = p2 * gx.y + p1 * gy.y;
+    let inv = inverseSqrt(max(max(dot(tang, tang), dot(bita, bita)), 1e-20));
+    let n = normalize(n0 - (tang * slope.x + bita * slope.y) * inv);
+    out.normal = n;
+
+    if (volume.origin.w < 0.5) {
+        return out;
+    }
+    // Lue un peu en avant du mur : les cellules noyées dedans sont neutres.
+    let uvw = (in.world_pos + n0 * 24.0 - volume.origin.xyz) * volume.scale.xyz + volume.half.xyz;
+    let lamp = textureSampleLevel(volume_color, lightmap_samp, uvw, 0.0);
+    let toward = textureSampleLevel(volume_dir, lightmap_samp, uvw, 0.0).xyz * 2.0 - 1.0;
+    if (lamp.a < 0.05 || dot(toward, toward) < 0.02) {
+        return out;
+    }
+    var l = normalize(toward);
+    // Source dominante derrière le mur : il est éclairé de biais.
+    l = normalize(l + n0 * max(0.45 - dot(n0, l), 0.0));
+    let flat_light = 0.32 + 0.68 * clamp(dot(n0, l), 0.0, 1.0);
+    let bump_light = 0.32 + 0.68 * clamp(dot(n, l), 0.0, 1.0);
+    out.light = clamp(bump_light / flat_light, 0.35, 1.9);
+
+    // Métal ou pierre ? Une couleur terne et claire brille davantage.
+    let v = normalize(camera.view_pos.xyz - in.world_pos);
+    let hi = max(base.r, max(base.g, base.b));
+    let sat = (hi - min(base.r, min(base.g, base.b))) / max(hi, 0.001);
+    let bright = smoothstep(0.02, 0.30, luma(base));
+    let metal = (1.0 - smoothstep(0.30, 0.75, sat)) * bright;
+    let gloss = 0.25 + 0.75 * bright;
+    let h = normalize(l + v);
+    let power = mix(14.0, 70.0, gloss * metal);
+    let lobe = pow(max(dot(n, h), 0.0), power) * (power + 8.0) * 0.04;
+    let edge = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
+    let tint = mix(vec3<f32>(1.0), base / max(hi, 0.001), 0.6 * metal);
+    out.spec = tint * (lobe * mix(0.07, 0.40, metal) + edge * 0.30 * gloss) * gloss;
+    return out;
+}
+
 fn shade(in: VsOut) -> vec4<f32> {
     let diffuse = textureSample(diffuse_tex, diffuse_samp, in.tex_uv);
-    let lm = textureSample(
+    let gx = dpdx(in.tex_uv);
+    let gy = dpdy(in.tex_uv);
+    let dp1 = dpdx(in.world_pos);
+    let dp2 = dpdy(in.world_pos);
+    let raw_light = textureSample(
         lightmap_tex,
         lightmap_samp,
         in.lightmap_uv,
         i32(in.lightmap_layer),
     );
+    let lm = vec4<f32>(baked_light(raw_light.rgb), 1.0);
     // Branche eau : si le bit FLAG_WATER (bit 0 de flags.x) est set,
     // on bascule sur le pipeline visuel dédié.
     if ((material_params.flags.x & 1u) != 0u) {
@@ -662,21 +790,37 @@ fn shade(in: VsOut) -> vec4<f32> {
     // Couleur de vertex effective : selon le rgbgen du shader, on garde
     // la couleur baked ou on la remplace par un glow (wave) ou une const.
     let vc = compute_rgb(in.color);
-    // couleur baked × lightmap × diffuse. Le sampler lightmap applique déjà
-    // l'overbright CPU-side en écrivant en Rgba8Unorm non-sRGB.
+    // couleur baked × lightmap × diffuse.
     var rgb = vc.rgb * lm.rgb * diffuse.rgb;
+    // Relief : murs éclairés par la map seulement (ni feu, ni néons, ni ciel,
+    // dont la lightmap est la couche neutre, la dernière).
+    var normal = in.normal;
+    var spec = vec3<f32>(0.0);
+    if (in.lightmap_layer + 1u < textureNumLayers(lightmap_tex)) {
+        let relief = wall_relief(in, diffuse.rgb, gx, gy, dp1, dp2);
+        normal = relief.normal;
+        rgb = rgb * relief.light * relief.grain;
+        spec = relief.spec * lm.rgb;
+    }
     // **CSM shadow factor** (v0.9.5++ #7) — on échantillonne la shadow
     // map du soleil et on assombrit la composante "lightmap directe".
     // Le lightmap Q3 inclut déjà la lumière indirecte (radiosity baked)
     // donc on n'écrase pas tout : on module à 65 % max (35 % de
     // l'éclairage reste comme ambient via radiosity).
     let shadow = shadow_factor(in.world_pos, in.normal);
-    let shadow_mix = mix(0.35, 1.0, shadow); // 0.35 ambiant min
-    rgb = rgb * shadow_mix;
+    // (Les ombres fixes sont déjà dans la lightmap : on n'assombrit que
+    // ce qu'elle dit éclairé. Sans cela, tout intérieur, à l'abri du
+    // soleil, perdait les deux tiers de sa lumière.)
+    let baked = smoothstep(0.6, 1.4, dot(lm.rgb, vec3<f32>(0.299, 0.587, 0.114)));
+    rgb = rgb * mix(1.0, mix(0.5, 1.0, shadow), baked);
+    // La courbe filmique finale (ACES) écrase les tons sombres de moitié :
+    // on les relève d'autant ici, sans toucher aux zones claires.
+    let lit = max(rgb.r, max(rgb.g, rgb.b));
+    rgb = rgb * mix(2.4, 1.0, smoothstep(0.0, 0.40, lit));
     // Ajout additif des dlights (halos rockets / muzzle flashes) —
     // PAS modulé par shadow car ce sont des lights locales (point
     // lights) qui ne sont pas occluded par la shadow map solaire.
-    rgb = rgb + dlight_contribution(in.world_pos, in.normal) * diffuse.rgb;
+    rgb = rgb + spec + dlight_contribution(in.world_pos, normal) * diffuse.rgb;
     // Fog Q3 (par-volume, no-op quand caméra hors volume).
     rgb = apply_fog(rgb, in.world_pos);
     // **Volumetric fog** (v0.9.5++) — raymarch per-pixel + sun

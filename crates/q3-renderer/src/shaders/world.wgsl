@@ -52,6 +52,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let lm = textureSample(lightmap_tex, lightmap_samp, in.lightmap_uv, i32(in.lightmap_layer));
     // couleur baked × lightmap — approximation raisonnable tant qu'on n'a
     // pas le shader system + textures diffuses.
-    let col = in.color.rgb * lm.rgb;
+    // (Ombres relevées et arrondi des hautes lumières : cf. `baked_light`, material.wgsl.)
+    let col = in.color.rgb * lm.rgb * 6.0 / (1.0 + 1.9 * max(lm.r, max(lm.g, lm.b)));
     return vec4<f32>(col, 1.0);
 }

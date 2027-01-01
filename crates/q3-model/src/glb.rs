@@ -155,7 +155,10 @@ impl GlbMesh {
                 &bytes[..4.min(bytes.len())]
             )));
         }
-        let (doc, buffers, _images) = gltf::import_slice(bytes)?;
+        // (Pas `import_slice` : il décoderait toutes les images, y compris
+        // celles qui ne servent pas, et refuserait les vectorielles.)
+        let gltf::Gltf { document: doc, blob } = gltf::Gltf::from_slice(bytes)?;
+        let buffers = gltf::import_buffers(&doc, None, blob)?;
         Self::from_document(&doc, &buffers)
     }
 
@@ -227,9 +230,10 @@ impl GlbMesh {
                 if base_color_texture.is_none() {
                     if let Some(info) = pbr.base_color_texture() {
                         let img = info.texture().source();
-                        if let Some(extracted) = extract_texture(&img, buffers) {
-                            base_color_texture = Some(extracted);
-                        }
+                        // (Entièrement noire = rendu raté à l'export, comme
+                        // `quad_pickup` : mieux vaut pas de texture.)
+                        base_color_texture = extract_texture(&img, buffers)
+                            .filter(|t| t.data.chunks_exact(4).any(|p| p[..3].iter().any(|c| *c > 8)));
                     }
                 }
                 if metallic_roughness_texture.is_none() {
@@ -466,6 +470,11 @@ fn extract_texture(
     };
     // Décode via la crate `image` — auto-detect le format si mime
     // est PNG/JPEG.
+    if mime == Some("image/x-q3v") {
+        // Texture vectorielle (`tools/vectorize_models.py`).
+        let img = q3_image::vector::decode(&data)?;
+        return Some(GlbTexture { width: img.width, height: img.height, data: img.pixels.to_vec() });
+    }
     let format = match mime {
         Some("image/png") => Some(image::ImageFormat::Png),
         Some("image/jpeg") => Some(image::ImageFormat::Jpeg),

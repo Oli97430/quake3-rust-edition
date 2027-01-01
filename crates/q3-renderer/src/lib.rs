@@ -17,23 +17,32 @@ pub mod bsp_mesh;
 pub mod camera;
 pub mod cubemap;
 pub mod decal;
+pub mod depth_fx;
 pub mod dlight;
 pub mod flare;
 pub mod fog;
+pub mod character;
+pub mod frustum;
 pub mod fsr;
 pub mod gi;
 pub mod gpu_particle;
 pub mod hdr_output;
 pub mod lightmap;
+pub mod light_volume;
+pub mod local_light;
 pub mod material;
 pub mod md3;
 pub mod particle;
+pub mod rain;
 pub mod post;
 pub mod drone;
 pub mod rt;
+pub mod scenery;
 pub mod sky;
 pub mod terrain;
+pub mod glyphs;
 pub mod text;
+pub mod video;
 
 use bytemuck::{Pod, Zeroable};
 use q3_bsp::Bsp;
@@ -78,6 +87,11 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// proches (acne control).  Future itération : passer à 1024² ×
 /// 2 cascades pour mieux gérer les distances.
 pub const SHADOW_MAP_SIZE: u32 = 2048;
+
+/// Demi-côté (unités monde) de la zone autour de la caméra où le décor
+/// des cartes terrain projette des ombres dynamiques — identique à
+/// `SHADOW_HALF` dans terrain.wgsl / scenery.wgsl.
+pub const SCENERY_SHADOW_HALF: f32 = 2200.0;
 
 /// **Format HDR** de la passe scene. Tous les pipelines world/3D
 /// (worldspawn, MD3, sky, particles, decals, beams, flares) ciblent
@@ -228,6 +242,11 @@ pub struct Renderer {
     camera: Camera,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
+    /// Lumières locales (binding 1 du groupe caméra) et celles posées par
+    /// le jeu pour cette image, hors `dlight`.
+    local_light_buffer: wgpu::Buffer,
+    local_lights: Vec<local_light::LocalLight>,
+    depth_fx: depth_fx::DepthFx,
     camera_bgl: wgpu::BindGroupLayout,
 
     lightmap_bgl: wgpu::BindGroupLayout,
@@ -250,6 +269,8 @@ pub struct Renderer {
     /// prop, +/= instance data.  Sera groupé par nom pour minimiser
     /// les changements de mesh à la frame.
     pending_props: Vec<(String, drone::DroneInstance)>,
+    /// Décor statique instancié de la carte terrain (végétation, rochers…).
+    scenery_gpu: Option<scenery::SceneryGpu>,
     fog_set: FogSet,
     fog_uniform: FogUniform,
 
@@ -275,9 +296,14 @@ pub struct Renderer {
     decal: DecalRenderer,
     dlight: DlightSet,
     particle: ParticleRenderer,
+    /// Pluie des cartes terrain (cf. `Camera::rain`).
+    rain: rain::RainRenderer,
     flare: FlareRenderer,
 
     text: TextRenderer,
+    video: video::VideoLayer,
+    /// Image de la carte plein écran (relief ombré).
+    map_image: video::VideoLayer,
 
     window: Arc<Window>,
     clear_color: wgpu::Color,
@@ -497,7 +523,7 @@ impl Renderer {
                 // RENDER_ATTACHMENT).
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -507,7 +533,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
@@ -790,7 +816,23 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                     min_binding_size: None,
                 },
                 count: None,
+            }, wgpu::BindGroupLayoutEntry {
+                // Lumières locales (cf. `lights.wgsl`).
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
             }],
+        });
+        let local_light_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("local-lights"),
+            size: std::mem::size_of::<local_light::LocalLightBuffer>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("camera-bg"),
@@ -798,8 +840,12 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: camera_buffer.as_entire_binding(),
+            }, wgpu::BindGroupEntry {
+                binding: 1,
+                resource: local_light_buffer.as_entire_binding(),
             }],
         });
+        let depth_fx = depth_fx::DepthFx::new(&device, &camera_bgl, &prev_depth_view, size.0, size.1);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world-shader"),
@@ -823,6 +869,36 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -886,12 +962,15 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         // sur le format surface (LDR sRGB) car le HUD est dessiné
         // APRÈS le tonemap, directement sur la swapchain.
         let text = TextRenderer::new(device.clone(), queue.clone(), format);
+        let video = video::VideoLayer::new(device.clone(), queue.clone(), format);
+        let map_image = video::VideoLayer::new(device.clone(), queue.clone(), format);
         let sky = SkyRenderer::new(device.clone(), &camera_bgl, SCENE_HDR_FORMAT);
         let beam = BeamRenderer::new(device.clone(), queue.clone(), &camera_bgl, SCENE_HDR_FORMAT);
         let decal = DecalRenderer::new(device.clone(), queue.clone(), &camera_bgl, SCENE_HDR_FORMAT);
         let dlight = DlightSet::new(&device, queue.clone());
         let fog_uniform = FogUniform::new(&device, queue.clone());
         let particle = ParticleRenderer::new(device.clone(), queue.clone(), &camera_bgl, SCENE_HDR_FORMAT);
+        let rain = rain::RainRenderer::new(&device, &camera_bgl, SCENE_HDR_FORMAT);
         let flare = FlareRenderer::new(device.clone(), queue.clone(), &camera_bgl, SCENE_HDR_FORMAT);
 
         // Post-process : créé avec des clones pour pouvoir conserver
@@ -946,6 +1025,9 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             camera,
             camera_buffer,
             camera_bind_group,
+            local_light_buffer,
+            local_lights: Vec::new(),
+            depth_fx,
             camera_bgl,
             lightmap_bgl,
             lightmap_array: None,
@@ -956,6 +1038,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             drone_gpu: None,
             pending_drones: Vec::new(),
             pending_props: Vec::new(),
+            scenery_gpu: None,
             fog_set: FogSet::default(),
             fog_uniform,
             material_cache: None,
@@ -966,8 +1049,11 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             decal,
             dlight,
             particle,
+            rain,
             flare,
             text,
+            video,
+            map_image,
             window,
             clear_color: wgpu::Color {
                 r: 0.05,
@@ -1000,8 +1086,16 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
 
     /// Charge une map BSP sur le GPU (remplace celle déjà chargée s'il y en a).
     pub fn upload_bsp(&mut self, bsp: &Bsp) -> Result<()> {
+        // Terrain et BSP sont exclusifs : on libère le terrain (et son
+        // thread de maillage) et on rend à la caméra sa portée d'arène.
+        self.terrain_gpu = None;
+        self.scenery_gpu = None;
+        self.camera.z_far = 16_384.0;
+        self.camera.sun_dir = glam::Vec3::ZERO;
+        self.camera.rain = 0.0;
         let lightmap = LightmapArray::new(&self.device, &self.queue, bsp);
         let white_layer = lightmap.white_layer;
+        let volume = light_volume::LightVolume::new(&self.device, &self.queue, bsp);
 
         let mesh = BspMesh::build(&self.device, bsp, white_layer)?;
         debug!(
@@ -1020,6 +1114,18 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&lightmap.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&volume.color),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&volume.dir),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: volume.uniform.as_entire_binding(),
                 },
             ],
         });
@@ -1096,6 +1202,8 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             self.queue.clone(),
             &self.camera_bgl,
             mat_cache.bind_group_layout(),
+            &self.shadow_bgl,
+            &self.shadow_pass_bgl,
             SCENE_HDR_FORMAT,
         );
         debug!("renderer: matériaux attachés");
@@ -1139,7 +1247,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     /// seule fois par session (le mesh est partagé).
     pub fn upload_drone_mesh(&mut self, mesh: &q3_model::glb::GlbMesh) {
         let dr = self.drone_gpu.get_or_insert_with(|| {
-            drone::DroneRenderer::new(self.device.clone(), self.queue.clone(), &self.camera_bgl)
+            drone::DroneRenderer::new(self.device.clone(), self.queue.clone(), &self.camera_bgl, &self.shadow_bgl, &self.shadow_pass_bgl)
         });
         dr.upload_mesh(mesh);
     }
@@ -1168,7 +1276,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     /// etc.) sous une clé string. Réutilise le pipeline drone.
     pub fn upload_prop(&mut self, name: &str, mesh: &q3_model::glb::GlbMesh) {
         let dr = self.drone_gpu.get_or_insert_with(|| {
-            drone::DroneRenderer::new(self.device.clone(), self.queue.clone(), &self.camera_bgl)
+            drone::DroneRenderer::new(self.device.clone(), self.queue.clone(), &self.camera_bgl, &self.shadow_bgl, &self.shadow_pass_bgl)
         });
         dr.upload_prop(name, mesh);
     }
@@ -1192,17 +1300,81 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         }
     }
 
+    /// Installe le décor statique instancié de la carte terrain courante
+    /// (remplace le précédent). Les instances sont envoyées au GPU une
+    /// fois pour toutes ; le rendu ne coûte ensuite rien côté CPU par
+    /// instance.
+    pub fn upload_scenery(
+        &mut self,
+        kinds: &[scenery::SceneryKind],
+        instances: Vec<(u16, scenery::SceneryInstance)>,
+    ) {
+        let params = self.terrain_gpu.as_ref().map(|tg| tg.params()).unwrap_or_default();
+        self.scenery_gpu = Some(scenery::SceneryGpu::new(
+            &self.device,
+            &self.queue,
+            &self.camera_bgl,
+            kinds,
+            instances,
+            params,
+            &self.shadow_bgl,
+            &self.shadow_pass_bgl,
+        ));
+    }
+
+    /// Ajoute ou remplace un secteur du décor (cf.
+    /// [`scenery::SceneryGpu::set_sector`]). Sans effet si aucun décor
+    /// n'a été installé par [`Self::upload_scenery`].
+    pub fn scenery_set_sector(&mut self, key: u64, instances: Vec<(u16, scenery::SceneryInstance)>) {
+        if let Some(sc) = self.scenery_gpu.as_mut() {
+            sc.set_sector(&self.device, key, instances);
+        }
+    }
+
+    /// Retire un secteur du décor.
+    pub fn scenery_remove_sector(&mut self, key: u64) {
+        if let Some(sc) = self.scenery_gpu.as_mut() {
+            sc.remove_sector(key);
+        }
+    }
+
+    /// Retire le décor statique (changement de carte).
+    pub fn clear_scenery(&mut self) {
+        self.scenery_gpu = None;
+    }
+
+    /// Statistiques de rendu du décor statique sur la dernière frame.
+    pub fn scenery_stats(&self) -> Option<scenery::SceneryStats> {
+        self.scenery_gpu.as_ref().map(|s| s.stats())
+    }
+
     /// **Battle Royale** — upload d'un `Terrain` heightmap pour
     /// rendu hors-BSP.  Crée le pipeline terrain dédié et garde un
     /// `Arc<Terrain>` qui sera tickée chaque frame par la sélection
     /// LOD selon la position caméra.
     pub fn upload_terrain(&mut self, terrain: std::sync::Arc<q3_terrain::Terrain>) {
+        self.upload_terrain_shaded(terrain, Default::default());
+    }
+
+    /// Comme [`Self::upload_terrain`], avec les ombres portées et le
+    /// couvert forestier du décor (cuits dans les sommets des terrains à
+    /// relief procédural).
+    pub fn upload_terrain_shaded(
+        &mut self,
+        terrain: std::sync::Arc<q3_terrain::Terrain>,
+        overlays: q3_terrain::clipmap::Overlays,
+    ) {
         let gpu = terrain::TerrainGpu::new(
             self.device.clone(),
             self.queue.clone(),
             &self.camera_bgl,
             terrain,
+            overlays,
+            &self.shadow_bgl,
+            &self.ssr_bgl,
         );
+        // La caméra doit voir jusqu'au bout du brouillard de la carte.
+        self.camera.z_far = gpu.params().z_far();
         self.terrain_gpu = Some(gpu);
         // Le BSP devient inactif quand on bascule en mode terrain
         // (mutuellement exclusifs côté gameplay).
@@ -1273,13 +1445,21 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         let Some(md3) = self.md3.as_mut() else {
             return Err(Error::renderer("md3: matériaux non attachés"));
         };
-        md3.load(vfs, path)
+        let mesh = md3.load(vfs, path)?;
+        // Textures des personnages et des armes décodées maintenant : en pleine partie,
+        // l'image sauterait au premier bot aperçu.
+        if let (Some(mats), true) = (self.material_cache.as_mut(), character::is_character_path(path)) {
+            for s in &mesh.surfaces {
+                mats.resolve(&s.shader_name);
+            }
+        }
+        Ok(mesh)
     }
 
     /// Queue une instance MD3 pour la frame en cours (frame 0 statique).
     pub fn draw_md3(&mut self, mesh: Arc<Md3Gpu>, transform: glam::Mat4, color: [f32; 4]) {
         if let Some(md3) = self.md3.as_mut() {
-            md3.queue_world(mesh, transform, color, 0, 0, 0.0);
+            md3.queue_world(mesh, transform, color, 0, 0, 0.0, None);
         }
     }
 
@@ -1296,7 +1476,31 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         lerp: f32,
     ) {
         if let Some(md3) = self.md3.as_mut() {
-            md3.queue_world(mesh, transform, color, frame_a, frame_b, lerp);
+            md3.queue_world(mesh, transform, color, frame_a, frame_b, lerp, None);
+        }
+    }
+
+    /// Comme [`Self::draw_md3_animated`], mais éclairé par le lightgrid de
+    /// la map : `light` vient de `q3_bsp::lightgrid::LightGrid::sample` au
+    /// point où se tient l'entité. Utilisé pour les personnages, qui
+    /// doivent s'assombrir dans l'ombre au lieu de briller uniformément.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_md3_lit(
+        &mut self,
+        mesh: Arc<Md3Gpu>,
+        transform: glam::Mat4,
+        color: [f32; 4],
+        frame_a: usize,
+        frame_b: usize,
+        lerp: f32,
+        light: Option<md3::EntityLight>,
+    ) {
+        if let Some(md3) = self.md3.as_mut() {
+            if mesh.character.is_some() {
+                md3.characters.queue(mesh, transform, color, frame_a, frame_b, lerp, light);
+            } else {
+                md3.queue_world(mesh, transform, color, frame_a, frame_b, lerp, light);
+            }
         }
     }
 
@@ -1335,6 +1539,9 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     pub fn begin_frame(&mut self) {
         let (w, h) = (self.surface_config.width, self.surface_config.height);
         self.text.begin_frame(w, h);
+        self.text.set_zoom((h as f32 / 1080.0).clamp(0.6, 4.0));
+        self.video.begin_frame();
+        self.map_image.begin_frame();
         if let Some(md3) = self.md3.as_mut() {
             md3.begin_frame();
         }
@@ -1407,6 +1614,12 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             spawn_time: now,
             lifetime,
         });
+    }
+
+    /// Lumières locales de cette image (lampadaires, phares), les plus
+    /// importantes d'abord. Les `dlight` s'y ajoutent d'elles-mêmes.
+    pub fn set_local_lights(&mut self, lights: Vec<local_light::LocalLight>) {
+        self.local_lights = lights;
     }
 
     /// Supprime toutes les dlights — à appeler au changement de map.
@@ -1533,9 +1746,47 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         self.text.push_text(x, y, scale, color, text);
     }
 
+    /// Fournit une trame vidéo RGBA (fond de menu, cinématique).
+    pub fn set_video_frame(&mut self, w: u32, h: u32, rgba: &[u8]) {
+        self.video.set_frame(w, h, rgba);
+    }
+
+    /// Affiche la dernière trame vidéo sous le HUD pour cette frame.
+    pub fn show_video(&mut self, fit: video::VideoFit, brightness: f32) {
+        self.video.show(fit, brightness);
+    }
+
+    /// Remplace l'image de la carte plein écran (RGBA).
+    pub fn set_map_image(&mut self, w: u32, h: u32, rgba: &[u8]) {
+        self.map_image.set_frame(w, h, rgba);
+    }
+
+    /// Affiche la carte dans le rectangle écran donné (pixels), sous le
+    /// HUD, par-dessus un voile noir d'opacité `veil` sur le jeu.
+    pub fn show_map_image(&mut self, x: f32, y: f32, w: f32, h: f32, veil: f32) {
+        let z = self.text.zoom();
+        self.map_image.show_over(video::VideoFit::Rect { x: x * z, y: y * z, w: w * z, h: h * z }, 1.0, veil);
+    }
+
+    /// Efface le HUD déjà émis pour cette frame (cinématique plein écran).
+    pub fn clear_hud(&mut self) {
+        self.text.clear();
+    }
+
+    /// Une trame vidéo a-t-elle déjà été fournie ?
+    pub fn has_video_frame(&self) -> bool {
+        self.video.has_frame()
+    }
+
     /// Émet un rectangle plein de couleur `color` (RGBA).
     pub fn push_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
         self.text.push_rect(x, y, w, h, color);
+    }
+
+    /// Dessin vectoriel de l'interface : panneaux, traits, arcs, icônes et
+    /// texte à chasse variable.
+    pub fn ui(&mut self) -> &mut text::TextRenderer {
+        &mut self.text
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1587,6 +1838,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         // Post-process : recrée scene_capture + bloom mip chain à la
         // nouvelle résolution. Fait une fois par resize, pas chaud.
         self.post.resize(w, h);
+        self.depth_fx.resize(&self.device, &self.prev_depth_view, w, h);
         // PostFx doit re-binder son input HDR sur le nouveau view.
         self.post.set_hdr_input(&self.taa_resolved_view, &self.depth_view);
     }
@@ -1600,6 +1852,8 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         self.decal.prune(now);
         self.dlight.prune(now);
         self.dlight.flush(now);
+        let lights = local_light::LocalLightBuffer::new(self.dlight.local_lights(now).chain(self.local_lights.iter().copied()));
+        self.queue.write_buffer(&self.local_light_buffer, 0, bytemuck::bytes_of(&lights));
         self.particle.prune(now);
 
         // Met à jour le fog uniform : si l'œil est dans un volume, le shader
@@ -1632,7 +1886,21 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         // frame courante. Doit se faire AVANT le render pass car ça
         // crée des buffers (alloc GPU) hors-pass.
         if let Some(tg) = self.terrain_gpu.as_mut() {
-            tg.update_chunks(self.camera.position);
+            let frustum = frustum::Frustum::from_view_proj(&uniform.view_proj);
+            tg.update_chunks(self.camera.position, Some(&frustum));
+            if let Some(sc) = self.scenery_gpu.as_mut() {
+                sc.update(self.camera.position, &frustum);
+            }
+        }
+
+        if let Some(md3) = self.md3.as_mut() {
+            md3.characters.prepare(
+                &self.device,
+                &self.queue,
+                self.camera.position,
+                &frustum::Frustum::from_view_proj(&uniform.view_proj),
+                self.terrain_gpu.as_ref().map(|tg| tg.params()),
+            );
         }
 
         // **Buckets de draw** — désormais pré-résolus une fois par map
@@ -1751,6 +2019,79 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             }
         }
 
+        // Objets de la frame : envoyés une fois, dessinés dans la carte
+        // d'ombre puis dans la passe principale.
+        if let Some(dr) = self.drone_gpu.as_mut() {
+            dr.prepare(&self.pending_drones, &self.pending_props);
+        }
+
+        // ─── **Ombres dynamiques du décor** (cartes terrain) ───
+        // La même carte d'ombre, cadrée sur les alentours de la caméra :
+        // arbres, fougères et rochers proches y sont rendus vus du soleil.
+        // Toujours effacée sur une carte terrain, pour que les shaders
+        // lisent « plein soleil » quand il n'y a rien à projeter.
+        if self.terrain_gpu.is_some() {
+            let sun = if self.camera.sun_dir.length_squared() > 0.01 {
+                self.camera.sun_dir.normalize()
+            } else {
+                glam::Vec3::new(-0.4, -0.3, 0.86).normalize()
+            };
+            // Centre aligné sur une grille de 32u : la carte ne « nage »
+            // pas quand la caméra bouge d'un rien.
+            let snap = |v: f32| (v / 32.0).round() * 32.0;
+            let center = glam::Vec3::new(
+                snap(self.camera.position.x),
+                snap(self.camera.position.y),
+                snap(self.camera.position.z),
+            );
+            // Soleil trop bas : ombres interminables, hors carte. Les
+            // shaders retombent alors sur l'ombre cuite (cf. `sun_shadow_weight`).
+            let casts = sun.z > 0.10;
+            let light_dir = if casts { sun } else { glam::Vec3::Z };
+            let up = if light_dir.z.abs() > 0.99 { glam::Vec3::Y } else { glam::Vec3::Z };
+            let sun_view = glam::Mat4::look_at_rh(center + light_dir * 30_000.0, center, up);
+            let h = SCENERY_SHADOW_HALF;
+            // Profondeur linéaire sur 60 000u (cf. biais dans les shaders).
+            let sun_proj = glam::Mat4::orthographic_rh(-h, h, -h, h, 1.0, 60_001.0);
+            self.queue.write_buffer(
+                &self.shadow_uniform,
+                0,
+                bytemuck::cast_slice(&(sun_proj * sun_view).to_cols_array()),
+            );
+            let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scenery-shadow-pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            if let (Some(sc), true) = (self.scenery_gpu.as_ref(), casts) {
+                shadow_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                shadow_pass.set_bind_group(2, &self.shadow_pass_bind_group, &[]);
+                // Les ombres s'allongent quand le soleil descend : on
+                // élargit d'autant la recherche des objets qui en projettent.
+                sc.draw_shadow(&mut shadow_pass, center, h * 1.25 + 350.0 / sun.z.max(0.1));
+            }
+            if let (Some(md3), true) = (self.md3.as_ref(), casts) {
+                shadow_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                shadow_pass.set_bind_group(2, &self.shadow_pass_bind_group, &[]);
+                md3.characters.draw_shadow(&mut shadow_pass);
+            }
+            // Véhicules, caisses, objets posés.
+            if let (Some(dr), true) = (self.drone_gpu.as_ref(), casts) {
+                shadow_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                shadow_pass.set_bind_group(2, &self.shadow_pass_bind_group, &[]);
+                dr.draw(&mut shadow_pass, true);
+            }
+        }
+
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main-pass"),
@@ -1829,6 +2170,14 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             // début de frame (cf. début de `render`).
             if let Some(tg) = self.terrain_gpu.as_ref() {
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                pass.set_bind_group(2, &self.shadow_bind_group, &[]);
+                pass.set_bind_group(3, &self.ssr_bind_group, &[]);
+                // Décor d'abord : arbres et herbe couvrent une grande part
+                // de l'écran, et le sol qu'ils cachent n'a alors plus à
+                // être calculé (son shader est le plus lourd de la frame).
+                if let Some(sc) = self.scenery_gpu.as_ref() {
+                    sc.draw(&mut pass);
+                }
                 tg.draw(&mut pass);
             }
 
@@ -1841,21 +2190,10 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             // Instance) avec un seul write par frame. Plus de bug
             // de uniform partagé. Les props sont groupés par nom
             // pour qu'on fasse 1 draw_indexed par mesh distinct.
-            if !self.pending_drones.is_empty() || !self.pending_props.is_empty() {
+            if let Some(dr) = self.drone_gpu.as_ref() {
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                // Group props par nom.
-                let mut groups: hashbrown::HashMap<String, Vec<drone::DroneInstance>> =
-                    hashbrown::HashMap::new();
-                for (name, inst) in &self.pending_props {
-                    groups.entry(name.clone()).or_default().push(*inst);
-                }
-                let groups_ref: Vec<(&str, &[drone::DroneInstance])> = groups
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_slice()))
-                    .collect();
-                if let Some(dr) = self.drone_gpu.as_mut() {
-                    dr.flush_and_draw(&mut pass, &self.pending_drones, &groups_ref);
-                }
+                pass.set_bind_group(2, &self.shadow_bind_group, &[]);
+                dr.draw(&mut pass, false);
             }
         }
         self.pending_drones.clear();
@@ -1894,6 +2232,10 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                 sky_pass.set_pipeline(self.sky.procedural_pipeline());
             }
             sky_pass.draw(0..3, 0..1);
+            // Pluie : par-dessus le ciel et le relief, dans la même passe.
+            if self.terrain_gpu.is_some() && self.camera.rain > 0.01 {
+                self.rain.draw(&mut sky_pass, self.camera.rain);
+            }
         }
 
         // --- passe MD3 world : pickups, persos — depth load, alpha blend.
@@ -1921,9 +2263,37 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                     timestamp_writes: None,
                 });
                 md3_pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                md3.flush_world(&mut md3_pass, mats);
+                md3.flush_world(&mut md3_pass, &self.shadow_bind_group, mats);
             }
         }
+
+        // --- Profondeur du monde : gardée à part avant que l'arme tenue en
+        // main ne l'efface. Elle sert à l'occlusion ambiante et aux halos
+        // de cette image, puis aux reflets de l'eau de la suivante.
+        let full_size = wgpu::Extent3d {
+            width: self.surface_config.width.max(1),
+            height: self.surface_config.height.max(1),
+            depth_or_array_layers: 1,
+        };
+        let whole = |texture, aspect| wgpu::ImageCopyTexture {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect,
+        };
+        encoder.copy_texture_to_texture(
+            whole(&self.depth_tex, wgpu::TextureAspect::DepthOnly),
+            whole(&self.prev_depth_tex, wgpu::TextureAspect::DepthOnly),
+            full_size,
+        );
+        self.depth_fx.run(
+            &self.queue,
+            &mut encoder,
+            &self.camera,
+            &self.camera_bind_group,
+            hdr_view,
+            self.taa_frame_index,
+        );
 
         // --- passe DECALS : marques de tir / explosion sur les surfaces.
         // Dessinée avant les beams pour que les faisceaux additifs
@@ -2046,6 +2416,13 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             self.beam.flush(&mut beam_pass);
         }
 
+        // Image du monde sans l'arme, pour les reflets de l'image suivante.
+        encoder.copy_texture_to_texture(
+            whole(&self.hdr_color_tex, wgpu::TextureAspect::All),
+            whole(&self.prev_hdr_color_tex, wgpu::TextureAspect::All),
+            full_size,
+        );
+
         // --- passe MD3 overlay : viewmodel — depth CLEAR à 1.0 pour
         // ne pas être clippé par le monde. Couleur conservée (load).
         if let (Some(md3), Some(mats)) = (self.md3.as_mut(), self.material_cache.as_mut()) {
@@ -2087,7 +2464,12 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         // soleil en UV écran pour le raymarch radial dans fs_compose.
         // Direction monde du soleil : matche celle de sky.wgsl
         // (-0.4, -0.3, 0.86) pour cohérence visuelle.
-        let sun_dir_world = glam::Vec3::new(-0.4, -0.3, 0.86).normalize();
+        // Sur les cartes à cycle jour/nuit, le soleil est celui de la caméra.
+        let sun_dir_world = if self.camera.sun_dir.length_squared() > 0.01 {
+            self.camera.sun_dir.normalize()
+        } else {
+            glam::Vec3::new(-0.4, -0.3, 0.86).normalize()
+        };
         // On positionne un point soleil très loin dans cette direction
         // depuis la caméra ; clip-space division donne la projection.
         let sun_world =
@@ -2159,6 +2541,8 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
+            self.video.draw(&mut hud_pass, self.surface_config.width, self.surface_config.height);
+            self.map_image.draw(&mut hud_pass, self.surface_config.width, self.surface_config.height);
             self.text.flush(&mut hud_pass);
         }
 
@@ -2172,45 +2556,6 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             .take()
             .map(|path| self.begin_capture(&mut encoder, &frame.texture, path));
 
-        // **Prev-HDR copy** (v0.9.5++ #10) — sauvegarde le HDR de cette
-        // frame pour que le water_shade de la frame suivante puisse y
-        // raymarch les SSR.  Coût : 1 copy GPU plein écran (~0.1ms).
-        let copy_size = wgpu::Extent3d {
-            width: self.surface_config.width.max(1),
-            height: self.surface_config.height.max(1),
-            depth_or_array_layers: 1,
-        };
-        encoder.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
-                texture: &self.hdr_color_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::ImageCopyTexture {
-                texture: &self.prev_hdr_color_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            copy_size,
-        );
-        // Copy depth aussi pour SSR water hit-test next frame.
-        encoder.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
-                texture: &self.depth_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            wgpu::ImageCopyTexture {
-                texture: &self.prev_depth_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            copy_size,
-        );
         // **TAA history copy** (v0.9.5++ #9) — resolved → history pour
         // alimenter le blend de la frame suivante.
         encoder.copy_texture_to_texture(
@@ -2226,7 +2571,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            copy_size,
+            full_size,
         );
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -2397,7 +2742,14 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         self.surface_config.height
     }
 
-    /// Projette un point monde Q3 vers des coordonnées écran (en pixels,
+    /// Taille de l'écran en unités d'interface (1080 de haut, sauf si
+    /// l'agrandissement a été changé par `ui().set_zoom`).
+    pub fn hud_size(&self) -> (f32, f32) {
+        let z = self.text.zoom();
+        (self.width() as f32 / z, self.height() as f32 / z)
+    }
+
+    /// Projette un point monde Q3 vers des coordonnées écran (unités HUD,
     /// origine haut-gauche, Y vers le bas comme pour le HUD).
     ///
     /// Retourne `None` si le point est derrière la caméra ou hors frustum
@@ -2420,8 +2772,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         if !(-1.2..=1.2).contains(&ndc_x) || !(-1.2..=1.2).contains(&ndc_y) {
             return None;
         }
-        let w = self.surface_config.width as f32;
-        let h = self.surface_config.height as f32;
+        let (w, h) = self.hud_size();
         // NDC Y va de -1 (bas) à +1 (haut) ; pixels vont de 0 (haut) à h (bas).
         let sx = (ndc_x * 0.5 + 0.5) * w;
         let sy = (1.0 - (ndc_y * 0.5 + 0.5)) * h;

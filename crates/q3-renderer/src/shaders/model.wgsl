@@ -16,6 +16,7 @@ struct CameraUniform {
     view_proj: mat4x4<f32>,
     view_pos: vec4<f32>,
     inv_view_proj_rot: mat4x4<f32>,
+    time_info: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 
@@ -23,6 +24,12 @@ struct ModelUniform {
     model: mat4x4<f32>,
     color: vec4<f32>,
     lerp_pad: vec4<f32>,
+    // rgb = ambiante lightgrid, w = 1 si éclairage d'entité fourni.
+    ambient: vec4<f32>,
+    // rgb = lumière dirigée lightgrid.
+    directed: vec4<f32>,
+    // xyz = direction monde vers la lumière.
+    light_dir: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> inst: ModelUniform;
 
@@ -108,6 +115,23 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // au-dessus de 1.0 en sRGB, mais wgpu fait un clamp implicite et le
     // résultat apparaît comme un highlight "sur-exposé" voulu.
     var final_rgb = base_rgb;
+    if (inst.ambient.w > 0.5) {
+        // **Entity lighting Q3** (R_SetupEntityLighting) : ambiante +
+        // dirigée du lightgrid. Le personnage prend la lumière de la
+        // pièce — sombre dans un couloir, éclairé de côté près d'une
+        // torche — au lieu de briller uniformément.
+        let l = normalize(inst.light_dir.xyz);
+        // Lambert légèrement « wrappé » : terminator doux sur les
+        // modèles low-poly sans aplatir le volume.
+        let ndl = clamp((dot(n, l) + 0.25) / 1.25, 0.0, 1.0);
+        let light = inst.ambient.rgb + inst.directed.rgb * ndl;
+        // Liseré discret, teinté par la lumière reçue : détache la
+        // silhouette des fonds sombres sans effet « néon ».
+        let ndv = clamp(dot(n, v), 0.0, 1.0);
+        let rim = pow(1.0 - ndv, 3.0) * 0.35;
+        let rim_col = (inst.ambient.rgb + inst.directed.rgb * 0.5) * rim;
+        final_rgb = albedo.rgb * inst.color.rgb * (light + rim_col);
+    }
     if (inst.lerp_pad.y > 0.5) {
         // Half-vector pour Blinn-Phong.
         let h = normalize(key_dir + v);
@@ -130,8 +154,14 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         // la scène autour est très lumineuse — Q3 applique un `r_intensity`
         // similaire au viewmodel pour éviter qu'il disparaisse dans le HDR
         // (bien qu'en 1999 le "HDR" se limitait au sRGB saturé).
-        final_rgb = base_rgb * 1.10 + spec_col + rim_col;
+        // L'arme suit l'heure qu'il est (soleil nul = arène, pas de nuit).
+        let sun = camera.time_info.yzw;
+        let day = mix(1.0, mix(0.22, 1.0, smoothstep(-0.12, 0.22, sun.z)), step(0.01, dot(sun, sun)));
+        final_rgb = (base_rgb * 1.10 + spec_col + rim_col) * day;
     }
+
+    final_rgb = final_rgb + albedo.rgb * inst.color.rgb * local_light(in.world_pos, n, 0.3)
+              + local_glint(in.world_pos, reflect(-v, n), 30.0) * 0.25;
 
     // Pas d'alpha-discard : la pipeline MD3 fait déjà du ALPHA_BLENDING.
     // Un seuil `a<0.5` rejetterait toute texture dont la stage sélectionnée
@@ -139,4 +169,11 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // flashes et effets cyan totalement invisibles — ou des parties de
     // viewmodels si leur material pointe sur une pass blend-first.
     return vec4<f32>(final_rgb, max(albedo.a, inst.color.a));
+}
+
+// Flammes et halos (`blendFunc add`) : leur propre lumière, ajoutée à l'image.
+@fragment
+fn fs_glow(in: VOut) -> @location(0) vec4<f32> {
+    let albedo = textureSample(diffuse_tex, diffuse_smp, in.uv);
+    return vec4<f32>(albedo.rgb * inst.color.rgb * inst.color.a * 1.5, 1.0);
 }

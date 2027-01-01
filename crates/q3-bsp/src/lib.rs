@@ -29,6 +29,7 @@ const _: () = assert!(
     "q3-bsp: target host doit être little-endian (Q3 BSP = LE)"
 );
 
+pub mod lightgrid;
 pub mod lumps;
 pub mod patch;
 pub mod raw;

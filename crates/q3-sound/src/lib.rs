@@ -22,6 +22,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::all)]
 
+pub mod ambient;
+
 use hashbrown::HashMap;
 use parking_lot::Mutex;
 use q3_common::{Error, Result};
@@ -340,6 +342,17 @@ impl SoundSystem {
         st.next_loop = st.next_loop.wrapping_add(1).max(1);
         st.loops.insert(h, LoopedEmitter { sink, emitter });
         Some(h)
+    }
+
+    /// Déplace un loop et règle son volume (avant atténuation) — pour les
+    /// ambiances qui suivent le joueur et se fondent les unes dans les
+    /// autres. Pris en compte au prochain [`Self::tick`]. No-op si le
+    /// handle n'existe plus.
+    pub fn set_loop(&self, handle: LoopHandle, position: Vec3, volume: f32) {
+        if let Some(l) = self.state.lock().loops.get_mut(&handle) {
+            l.emitter.position = position;
+            l.emitter.volume = volume.clamp(0.0, 1.0);
+        }
     }
 
     /// Stoppe un loop précis spawné par `play_3d_loop`.  No-op si le

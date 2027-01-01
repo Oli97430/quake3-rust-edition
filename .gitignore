@@ -17,3 +17,11 @@ Cargo.lock.bak
 
 # q3config user (résolution / sensibilité / cvars perso)
 /q3config.cfg
+
+# Cinématiques (volumineuses — régénérées avec tools/make_trailer.sh)
+/assets/video/*.mjpeg
+/assets/video/*.ogg
+
+# Textures agrandies (dérivées des pk3 du joueur : tools/upscale_characters.py)
+/assets/hd/
+__pycache__/

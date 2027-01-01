@@ -89,6 +89,8 @@ pub struct LocalInput {
     pub walk: bool,
     pub fire: bool,
     pub use_holdable: bool,
+    /// Touche d'action (monter dans un véhicule / en descendre).
+    pub use_action: bool,
     pub view_pitch: f32,
     pub view_yaw: f32,
     pub view_roll: f32,
@@ -107,6 +109,9 @@ impl LocalInput {
         }
         if self.crouch {
             b |= q3_net::buttons::CROUCH;
+        }
+        if self.use_action {
+            b |= q3_net::buttons::USE;
         }
         if self.walk {
             b |= q3_net::buttons::WALK;
@@ -190,6 +195,8 @@ pub struct ClientState {
     /// nouvelle baseline toutes les `FULL_SNAPSHOT_INTERVAL` ticks
     /// (cf. server.rs) — on l'écrase à chaque arrivée.
     last_full_baseline: Option<Snapshot>,
+    /// Deltas jetés faute de la bonne baseline (paquet full perdu).
+    pub deltas_dropped: u32,
     /// Scheduler 60 Hz pour l'envoi des UserCmd.
     send_accum: f32,
     /// Time référence pour calculer `delta_ms` de chaque UserCmd. Passé
@@ -229,6 +236,7 @@ impl ClientState {
             my_slot: None,
             latest_snapshot: None,
             last_full_baseline: None,
+            deltas_dropped: 0,
             send_accum: 0.0,
             last_cmd_at: None,
             last_handshake_send: None,
@@ -484,6 +492,7 @@ impl ClientState {
                     if delta.baseline_server_time != baseline.server_time {
                         // Désynchro : le serveur croit qu'on a une autre
                         // baseline. On attend le prochain full (cycle 1 s).
+                        self.deltas_dropped += 1;
                         debug!(
                             "net/client: delta baseline_time={} ≠ notre full {}, drop",
                             delta.baseline_server_time, baseline.server_time
@@ -499,7 +508,14 @@ impl ClientState {
         }
     }
 
-    fn on_snapshot(&mut self, snap: Snapshot) {
+    fn on_snapshot(&mut self, mut snap: Snapshot) {
+        // Snapshot précédent pas encore lu (image longue à calculer) : ses
+        // évènements ponctuels n'arriveront pas deux fois, on les garde.
+        if let Some(unread) = self.latest_snapshot.take() {
+            let mut events = unread.events;
+            events.append(&mut snap.events);
+            snap.events = events;
+        }
         // Première snapshot : on enregistre notre slot pour le rendu.
         if self.my_slot.is_none() {
             self.my_slot = Some(snap.client_slot);
@@ -700,6 +716,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         };
         state.on_snapshot(snap);
 
@@ -734,6 +751,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         });
 
         let rtt = state.last_rtt_ms.expect("RTT mesuré");
@@ -773,6 +791,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         };
         let payload = snap.encode().unwrap();
         // Simule un paquet entrant via NetChannel pour passer dans le
@@ -822,6 +841,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         });
         let p = state.take_latest_snapshot().unwrap();
         let nums: Vec<u32> = p.cmds_to_replay.iter().map(|c| c.cmd_number).collect();
@@ -837,6 +857,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         });
         let p = state.take_latest_snapshot().unwrap();
         let nums: Vec<u32> = p.cmds_to_replay.iter().map(|c| c.cmd_number).collect();

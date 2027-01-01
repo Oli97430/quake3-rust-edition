@@ -823,6 +823,13 @@ fn color_grade(rgb: vec3<f32>) -> vec3<f32> {
     return mix(rgb, satured, 0.25);
 }
 
+// Reflets d'objectif : réservés au soleil et aux explosions — des fenêtres
+// éclairées la nuit laissaient des taches floues dans le ciel.
+fn dazzle(uv: vec2<f32>) -> vec3<f32> {
+    let c = textureSample(bloom_tex, samp, uv).rgb;
+    return c * smoothstep(1.0, 2.5, max(c.r, max(c.g, c.b)));
+}
+
 @fragment
 fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
     // **Chromatic aberration** — DÉSACTIVÉ (v0.9.5++ polish) — le user
@@ -884,52 +891,8 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // **SSAO depth-based** (v0.9.5++ #8) — vraie occlusion ambiante
-    // calculée depuis le depth buffer.  Algorithme Crytek-simplifié :
-    //   1. Sample center depth z0
-    //   2. Sample 8 voisins en disque (4-pixel radius)
-    //   3. Pour chaque voisin : si son depth est PLUS PROCHE de la
-    //      caméra que z0 dans une plage [near, far], il occulte le
-    //      pixel courant (il bouche la lumière)
-    //   4. ao = 1 - moyenne_occlusion × intensity
-    // Coût : 9 textureLoad par pixel, négligeable sur GPU moderne.
-    // Skip sur le sky (z >= 0.999) — pas d'AO sur l'horizon.
-    let depth_dims = textureDimensions(depth_tex);
-    let center_pixel = vec2<i32>(
-        i32(in.uv.x * f32(depth_dims.x)),
-        i32(in.uv.y * f32(depth_dims.y)),
-    );
-    let center_depth = textureLoad(depth_tex, center_pixel, 0);
-    var ao_factor = 1.0;
-    if (center_depth < 0.999) {
-        // **Kernel SSAO précomputé** (v0.9.5++ perf) — `var` array
-        // (pas `let`) pour permettre l'indexation runtime en WGSL.
-        // Économise 16 trig ops/fragment vs le cos/sin original.
-        var kernel: array<vec2<i32>, 8>;
-        kernel[0] = vec2<i32>( 4,  0);
-        kernel[1] = vec2<i32>( 3,  3);
-        kernel[2] = vec2<i32>( 0,  4);
-        kernel[3] = vec2<i32>(-3,  3);
-        kernel[4] = vec2<i32>(-4,  0);
-        kernel[5] = vec2<i32>(-3, -3);
-        kernel[6] = vec2<i32>( 0, -4);
-        kernel[7] = vec2<i32>( 3, -3);
-        var occlusion = 0.0;
-        for (var i = 0u; i < 8u; i = i + 1u) {
-            let off = kernel[i];
-            let sp = center_pixel + off;
-            let sp_clamped = vec2<i32>(
-                clamp(sp.x, 0, i32(depth_dims.x) - 1),
-                clamp(sp.y, 0, i32(depth_dims.y) - 1),
-            );
-            let sample_depth = textureLoad(depth_tex, sp_clamped, 0);
-            let delta = center_depth - sample_depth;
-            if (delta > 0.0001 && delta < 0.005) {
-                occlusion = occlusion + (1.0 - smoothstep(0.0, 0.005, delta));
-            }
-        }
-        ao_factor = 1.0 - (occlusion / 8.0) * 0.55;
-    }
+    // (Occlusion ambiante : cf. `depth_fx.wgsl`. Ici, la profondeur ne
+    // contient plus que l'arme tenue en main.)
 
     // **Vignette** — dégradé radial doux qui assombrit les coins.
     // Magnitude RÉDUITE 0.20 → 0.10 (v0.9.5++ polish) — le user trouvait
@@ -945,21 +908,21 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
     // Ghost 1 : symétrique exact (offset = 1.0 → de l'autre côté du centre)
     let g1_uv = in.uv + to_center * 2.0;
     let g1_w = clamp(1.0 - length(g1_uv - vec2<f32>(0.5, 0.5)) * 1.6, 0.0, 1.0);
-    ghosts = ghosts + textureSample(bloom_tex, samp, g1_uv).rgb * g1_w * 0.45
+    ghosts = ghosts + dazzle(g1_uv) * g1_w * 0.45
                     * vec3<f32>(1.0, 0.92, 0.82); // teinte chaude
     // Ghost 2 : 0.6× distance — proche du centre
     let g2_uv = in.uv + to_center * 1.6;
     let g2_w = clamp(1.0 - length(g2_uv - vec2<f32>(0.5, 0.5)) * 1.4, 0.0, 1.0);
-    ghosts = ghosts + textureSample(bloom_tex, samp, g2_uv).rgb * g2_w * 0.30
+    ghosts = ghosts + dazzle(g2_uv) * g2_w * 0.30
                     * vec3<f32>(0.85, 1.0, 1.05); // teinte cyan
     // Ghost 3 : 0.3× — petit halo près du centre
     let g3_uv = in.uv + to_center * 1.3;
     let g3_w = clamp(1.0 - length(g3_uv - vec2<f32>(0.5, 0.5)) * 1.2, 0.0, 1.0);
-    ghosts = ghosts + textureSample(bloom_tex, samp, g3_uv).rgb * g3_w * 0.20;
+    ghosts = ghosts + dazzle(g3_uv) * g3_w * 0.20;
     // Ghost 4 : décalage opposé — fantôme externe
     let g4_uv = in.uv - to_center * 0.5;
     let g4_w = clamp(1.0 - length(g4_uv - vec2<f32>(0.5, 0.5)) * 1.8, 0.0, 1.0);
-    ghosts = ghosts + textureSample(bloom_tex, samp, g4_uv).rgb * g4_w * 0.25
+    ghosts = ghosts + dazzle(g4_uv) * g4_w * 0.25
                     * vec3<f32>(1.05, 0.95, 0.85);
     // Halo radial : brouillard léger autour du centre quand bloom fort
     let center_bloom = textureSample(bloom_tex, samp, vec2<f32>(0.5, 0.5)).rgb;
@@ -973,7 +936,7 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
     // **Color grading** appliqué AVANT tonemap : on agit sur l'HDR
     // linéaire pour que le tonemap ACES écrase ensuite proprement les
     // hautes lumières teintées sans clipping fluo.
-    let hdr_combined = (scene + bloom + ghosts + god_rays) * ao_factor * vignette;
+    let hdr_combined = (scene + bloom + ghosts + god_rays) * vignette;
     let graded = color_grade(hdr_combined);
     let mapped = aces_tonemap(graded);
 

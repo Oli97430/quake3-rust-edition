@@ -250,6 +250,8 @@ pub struct DroneRenderer {
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
     pipeline: wgpu::RenderPipeline,
+    /// Profondeur vue du soleil (ombres portées des objets).
+    shadow_pipeline: wgpu::RenderPipeline,
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
     mesh: Option<DroneMeshGpu>,
@@ -261,6 +263,9 @@ pub struct DroneRenderer {
     /// Réutilisé entre frames via `clear()` → pas d'alloc heap par frame
     /// (avant on faisait `Vec::with_capacity(total)` × N flush/sec).
     scratch_instances: Vec<DroneInstance>,
+    /// Modèles à dessiner cette frame : (nom, ou `None` pour le drone ;
+    /// instances dans le tampon).
+    groups: Vec<(Option<String>, std::ops::Range<u32>)>,
     /// BGL pour le matériau (texture + sampler) — partagée par tous
     /// les meshes. Group 1 du pipeline.
     material_bgl: wgpu::BindGroupLayout,
@@ -281,10 +286,12 @@ impl DroneRenderer {
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
         camera_bgl: &wgpu::BindGroupLayout,
+        shadow_bgl: &wgpu::BindGroupLayout,
+        shadow_pass_bgl: &wgpu::BindGroupLayout,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("drone-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/drone.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("shaders/atmo.wgsl"), include_str!("shaders/lights.wgsl"), include_str!("shaders/drone.wgsl")).into()),
         });
 
         // **Material BGL** — PBR : 3 textures + sampler + factors uniform.
@@ -383,7 +390,7 @@ impl DroneRenderer {
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("drone-pipeline-layout"),
-            bind_group_layouts: &[camera_bgl, &material_bgl],
+            bind_group_layouts: &[camera_bgl, &material_bgl, shadow_bgl],
             push_constant_ranges: &[],
         });
 
@@ -428,6 +435,34 @@ impl DroneRenderer {
             cache: None,
         });
 
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("drone-shadow-layout"),
+            bind_group_layouts: &[camera_bgl, &material_bgl, shadow_pass_bgl],
+            push_constant_ranges: &[],
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("drone-shadow-pipeline"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_shadow",
+                compilation_options: Default::default(),
+                buffers: &layouts,
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview: None,
+            cache: None,
+        });
+
         let instance_capacity = INITIAL_INSTANCE_CAPACITY;
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("drone-instance-vb"),
@@ -442,6 +477,7 @@ impl DroneRenderer {
             device,
             queue,
             pipeline,
+            shadow_pipeline,
             instance_buffer,
             instance_capacity,
             mesh: None,
@@ -458,6 +494,7 @@ impl DroneRenderer {
             _flat_normal_tex,
             _default_mr_tex,
             scratch_instances: Vec::with_capacity(64),
+            groups: Vec::new(),
         }
     }
 
@@ -531,69 +568,48 @@ impl DroneRenderer {
         info!("drone-gpu: instance buffer grown to {}", new_cap);
     }
 
-    /// Upload les instances + dessine en groupes (drone, puis chaque prop).
-    /// `drones` et `props_grouped` doivent être pré-organisés par mesh.
-    pub fn flush_and_draw<'a>(
-        &'a mut self,
-        pass: &mut wgpu::RenderPass<'a>,
-        drones: &[DroneInstance],
-        props_grouped: &[(&'a str, &[DroneInstance])],
-    ) {
-        // Calcule la layout offsets dans le buffer.
-        let total: usize = drones.len()
-            + props_grouped.iter().map(|(_, v)| v.len()).sum::<usize>();
-        if total == 0 {
+    /// Envoie au GPU les instances de la frame, rangées par modèle.
+    pub fn prepare(&mut self, drones: &[DroneInstance], props: &[(String, DroneInstance)]) {
+        self.scratch_instances.clear();
+        self.scratch_instances.extend_from_slice(drones);
+        self.groups.clear();
+        if !drones.is_empty() {
+            self.groups.push((None, 0..drones.len() as u32));
+        }
+        let mut by_name: HashMap<&str, Vec<DroneInstance>> = HashMap::new();
+        for (name, inst) in props {
+            by_name.entry(name.as_str()).or_default().push(*inst);
+        }
+        for (name, list) in by_name {
+            let first = self.scratch_instances.len() as u32;
+            self.scratch_instances.extend_from_slice(&list);
+            self.groups.push((Some(name.to_string()), first..first + list.len() as u32));
+        }
+        if self.scratch_instances.is_empty() {
             return;
         }
-        self.ensure_capacity(total);
+        self.ensure_capacity(self.scratch_instances.len());
+        self.queue.write_buffer(&self.instance_buffer, 0, cast_slice(&self.scratch_instances));
+    }
 
-        // **Scratch buffer réutilisé** (v0.9.5++ perf) — au lieu de
-        // `Vec::with_capacity(total)` qui allouait par frame, on
-        // réutilise `self.scratch_instances` via `clear() + extend()`.
-        // Économie : 1 alloc heap/frame × ~60 fps = ~60 allocs/s
-        // évitées sur scènes avec drones+props.
-        self.scratch_instances.clear();
-        self.scratch_instances.reserve(total);
-        self.scratch_instances.extend_from_slice(drones);
-        for (_, v) in props_grouped {
-            self.scratch_instances.extend_from_slice(v);
+    /// Dessine ce que [`Self::prepare`] a envoyé. `shadow` : dans la carte
+    /// d'ombre du soleil (sa matrice doit être liée sur le groupe 2).
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, shadow: bool) {
+        if self.groups.is_empty() {
+            return;
         }
-        self.queue.write_buffer(
-            &self.instance_buffer,
-            0,
-            cast_slice(&self.scratch_instances),
-        );
-
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(if shadow { &self.shadow_pipeline } else { &self.pipeline });
         pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-
-        let mut cursor: u32 = 0;
-        if !drones.is_empty() {
-            if let Some(m) = self.mesh.as_ref() {
-                pass.set_bind_group(1, &m.material_bg, &[]);
-                pass.set_vertex_buffer(0, m.vertex_buffer.slice(..));
-                pass.set_index_buffer(m.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                let count = drones.len() as u32;
-                pass.draw_indexed(0..m.index_count, 0, cursor..(cursor + count));
-                cursor += count;
-            } else {
-                cursor += drones.len() as u32;
-            }
-        }
-        for (name, v) in props_grouped {
-            if v.is_empty() {
-                continue;
-            }
-            if let Some(m) = self.props.get(*name) {
-                pass.set_bind_group(1, &m.material_bg, &[]);
-                pass.set_vertex_buffer(0, m.vertex_buffer.slice(..));
-                pass.set_index_buffer(m.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                let count = v.len() as u32;
-                pass.draw_indexed(0..m.index_count, 0, cursor..(cursor + count));
-                cursor += count;
-            } else {
-                cursor += v.len() as u32;
-            }
+        for (name, range) in &self.groups {
+            let mesh = match name {
+                None => self.mesh.as_ref(),
+                Some(name) => self.props.get(name.as_str()),
+            };
+            let Some(m) = mesh else { continue };
+            pass.set_bind_group(1, &m.material_bg, &[]);
+            pass.set_vertex_buffer(0, m.vertex_buffer.slice(..));
+            pass.set_index_buffer(m.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..m.index_count, 0, range.clone());
         }
     }
 }

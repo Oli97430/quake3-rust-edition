@@ -56,7 +56,7 @@ impl Terrain {
             return TerrainTrace::miss(end);
         }
         // Step taille = demi-sample pour respecter Nyquist horizontal.
-        let step = (self.meta.units_per_sample * 0.5).max(1.0);
+        let step = (self.probe_step() * 0.5).max(1.0);
         let n_steps = (len / step).ceil() as usize;
         let n_steps = n_steps.clamp(1, 8192); // cap dur de sécurité
 
@@ -100,7 +100,7 @@ impl Terrain {
     /// Normale du terrain au point monde (x, y) — calculée par sobel
     /// 3×3 sur la heightmap.  Propre et O(1).
     pub fn normal_at(&self, x: f32, y: f32) -> Vec3 {
-        let s = self.meta.units_per_sample;
+        let s = self.probe_step();
         let dz_dx = (self.height_at(x + s, y) - self.height_at(x - s, y)) / (2.0 * s);
         let dz_dy = (self.height_at(x, y + s) - self.height_at(x, y - s)) / (2.0 * s);
         // Normale = (-dz/dx, -dz/dy, 1) puis renorm.
@@ -128,8 +128,12 @@ mod tests {
             height: h,
             samples: vec![s; w * h],
             splat: vec![[255, 0, 0, 0]; w * h],
+            shade: Vec::new(),
+            feature: Vec::new(),
+            source: None,
             meta: TerrainMeta {
                 name: "flat".into(),
+                world_scale: 1.0,
                 width: w,
                 height: h,
                 z_min,

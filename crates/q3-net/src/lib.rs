@@ -27,7 +27,7 @@ pub use handshake::{
     ClientHandshake, ClientState, ClientStep, ServerHandshake, SlotState,
 };
 pub use messages::{
-    buttons, player_flags, powerup_flags, sound_id, team, ClientPacket, EntityKindWire,
+    buttons, player_flags, BrMatchInfo, CRATE_ID_BASE, LOOT_ID_BASE, LOOT_PER_CRATE, VEHICLE_ID_BASE, powerup_flags, sound_id, team, world_kill, ClientPacket, EntityKindWire,
     EntityState, ExplosionKind, PickupState, PlayerInfo, PlayerState, ServerEvent, Snapshot,
     SnapshotDelta, UserCmd, MAX_ENTITIES_PER_SNAPSHOT, MAX_EVENTS_PER_SNAPSHOT,
     MAX_PLAYERS_PER_SNAPSHOT, MAX_USERCMDS_PER_PACKET, PROTOCOL_VERSION, TAG_CLIENT_PACKET,

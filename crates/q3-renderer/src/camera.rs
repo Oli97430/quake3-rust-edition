@@ -30,7 +30,8 @@ const FOV_REF_ASPECT: f32 = 4.0 / 3.0;
 /// * `view_pos`  : position monde de la caméra + 1 pour padding.
 /// * `inv_view_proj_rot` : inverse de (proj × view_sans_translation), pour
 ///   reconstituer une direction monde à partir d'un NDC — utile au skybox.
-/// * `time_info` : `[time, 0, 0, 0]` — horloge applicative en secondes,
+/// * `time_info` : `[time, soleil.xyz]` — horloge applicative en secondes
+///   et direction du soleil (nulle = soleil fixe),
 ///   utilisée par les shaders qui animent les UV (`tcmod scroll/rotate`)
 ///   ou la couleur (`rgbgen wave`).  Les shaders qui n'en ont pas besoin
 ///   peuvent simplement ne pas déclarer ce champ dans leur struct WGSL.
@@ -69,6 +70,13 @@ pub struct Camera {
     pub aspect: f32,
     pub z_near: f32,
     pub z_far: f32,
+    /// Direction du soleil (vers le soleil) sur les cartes à cycle
+    /// jour/nuit ; nul = soleil fixe par défaut des shaders. Voyage dans
+    /// `time_info.yzw`.
+    pub sun_dir: Vec3,
+    /// Intensité de la pluie `[0, 1]` (cartes terrain) : transmise aux
+    /// shaders dans `view_pos.w`.
+    pub rain: f32,
     pub fov_mode: FovMode,
     /// **TAA jitter** (v0.9.5++ #9) — offset sub-pixel appliqué à la
     /// projection en NDC space.  Halton(2,3) varie chaque frame ; le
@@ -86,6 +94,8 @@ impl Camera {
             aspect,
             z_near: DEFAULT_Z_NEAR,
             z_far: DEFAULT_Z_FAR,
+            sun_dir: Vec3::ZERO,
+            rain: 0.0,
             fov_mode: FovMode::HorPlus,
             taa_jitter: [0.0, 0.0],
         }
@@ -237,9 +247,9 @@ impl Camera {
     pub fn uniform(&self, time: f32) -> CameraUniform {
         CameraUniform {
             view_proj: self.view_proj().to_cols_array_2d(),
-            view_pos: [self.position.x, self.position.y, self.position.z, 1.0],
+            view_pos: [self.position.x, self.position.y, self.position.z, self.rain.clamp(0.0, 1.0)],
             inv_view_proj_rot: self.inv_view_proj_rot().to_cols_array_2d(),
-            time_info: [time, 0.0, 0.0, 0.0],
+            time_info: [time, self.sun_dir.x, self.sun_dir.y, self.sun_dir.z],
         }
     }
 

@@ -28,8 +28,9 @@
 //!
 //! ## Versionning
 //!
-//! [`PROTOCOL_VERSION`] est négocié dans le `userinfo` du paquet `connect`
-//! OOB. Les versions divergentes refusent la connexion plutôt que d'inter-
+//! [`PROTOCOL_VERSION`] est annoncé par le client dans le `userinfo` du
+//! paquet `connect` et par le serveur dans `connectResponse` (cf.
+//! `handshake`). Les versions divergentes refusent la connexion plutôt que d'inter-
 //! préter du flux mal cadré — un mismatch silencieux donne des comportements
 //! impossible à débugger en prod.
 
@@ -39,7 +40,13 @@ use q3_common::Error;
 /// Numéro de version du protocole applicatif. Incrémenter à toute
 /// modification non-rétrocompatible des structures ci-dessous (ajout de
 /// champ, changement d'enum, etc.).
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// 2 : match Battle Royale dans les snapshots, véhicules, touche d'action,
+/// obstacles de l'île simulés par le serveur.
+/// 3 : végétation éclaircie (client et serveur recalculent les mêmes arbres).
+/// 4 : villes et bâtiments de l'île ; armes, propulseurs et pièges des arènes
+/// gérés par le serveur.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Tag de paquet client → serveur (batch de `UserCmd`).
 pub const TAG_CLIENT_PACKET: u8 = 1;
@@ -69,7 +76,10 @@ pub const MAX_ENTITIES_PER_SNAPSHOT: usize = 256;
 /// quelques dizaines d'items ; 512 est large. Borne le `Vec::with_capacity`
 /// alimenté par un compteur u16 réseau non fiable (sinon un en-tête forgé
 /// force une préallocation de ~256 Ko par paquet).
-pub const MAX_PICKUPS_PER_SNAPSHOT: usize = 512;
+///
+/// Un match Battle Royale sur l'île entière compte jusqu'à 212 camps de
+/// 8 états (caisse + 7 objets), plus les objets de la carte.
+pub const MAX_PICKUPS_PER_SNAPSHOT: usize = 2048;
 
 // ---------------------------------------------------------------------------
 // Boutons du joueur (bitset)
@@ -84,6 +94,8 @@ pub mod buttons {
     pub const CROUCH: u16 = 1 << 2;
     pub const WALK: u16 = 1 << 3;
     pub const USE_HOLDABLE: u16 = 1 << 4;
+    /// Touche d'action : monter dans un véhicule / en descendre.
+    pub const USE: u16 = 1 << 5;
 }
 
 // ---------------------------------------------------------------------------
@@ -127,6 +139,11 @@ pub struct UserCmd {
 }
 
 impl UserCmd {
+    /// La même commande sans aucune action ni déplacement (joueur mort).
+    pub fn idle(self) -> Self {
+        Self { forward: 0, side: 0, up: 0, buttons: 0, ..self }
+    }
+
     /// Taille d'une `UserCmd` sur le fil, en octets.
     pub const WIRE_SIZE: usize = 4 + 3 + 2 + 6 + 1 + 1;
 
@@ -366,6 +383,11 @@ pub mod player_flags {
     /// passage sur les pickups. Le client masque son HUD ammo/weapon
     /// et peut afficher un overlay « SPECTATING ».
     pub const SPECTATOR: u8 = 1 << 5;
+    /// Battle Royale : le joueur est en largage (avion, chute, freinage).
+    /// Sa position vient du serveur, sans prédiction côté client.
+    pub const DROP: u8 = 1 << 6;
+    /// Le joueur conduit un véhicule (même règle que `DROP`).
+    pub const DRIVING: u8 = 1 << 7;
 }
 
 impl PlayerState {
@@ -450,7 +472,19 @@ pub enum EntityKindWire {
     /// BFG projectile — gros, lent, splash énorme (300dmg/200rad).
     /// Visuel typique : sphère verte avec halo.
     Bfg = 5,
+    /// Véhicule d'un match Battle Royale : `id` = `VEHICLE_ID_BASE` +
+    /// index, `velocity` = (cap en radians, vitesse, 0).
+    Vehicle = 6,
 }
+
+/// Base des identifiants d'entité des véhicules.
+pub const VEHICLE_ID_BASE: u32 = 0x4000_0000;
+/// Identifiants d'objet réservés au butin Battle Royale : caisse
+/// ouverte = `CRATE_ID_BASE + caisse` ; objet d'une caisse =
+/// `LOOT_ID_BASE + caisse * LOOT_PER_CRATE + rang`.
+pub const CRATE_ID_BASE: u16 = 10_000;
+pub const LOOT_ID_BASE: u16 = 20_000;
+pub const LOOT_PER_CRATE: u16 = 8;
 
 impl EntityKindWire {
     pub fn from_u8(v: u8) -> Option<Self> {
@@ -460,6 +494,7 @@ impl EntityKindWire {
             3 => Self::Grenade,
             4 => Self::Explosion,
             5 => Self::Bfg,
+            6 => Self::Vehicle,
             _ => return None,
         })
     }
@@ -551,6 +586,67 @@ pub struct Snapshot {
     /// Métadonnées des slots (noms). Inclus dans tous les snapshots
     /// full ; les deltas héritent de leur baseline. Coût ~17 octets/slot.
     pub players_info: Vec<PlayerInfo>,
+    /// Match Battle Royale en cours sur le serveur (`None` = aucun).
+    /// Comme `players_info` : envoyé dans les snapshots full, hérité de
+    /// la baseline par les deltas.
+    pub br: Option<BrMatchInfo>,
+}
+
+/// Paramètres d'un match Battle Royale sur terrain. Tout le reste
+/// (trajet de l'anneau, camps de butin, abris) se déduit de la graine :
+/// chaque client reconstruit le même match à partir de ces 22 octets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrMatchInfo {
+    /// Centre de la zone de départ (monde, XY).
+    pub center: [f32; 2],
+    pub radius: f32,
+    pub seed: u32,
+    /// `server_time` (ms) du début du match — horloge de l'anneau.
+    pub started_ms: u32,
+    /// Nombre de bots prévu (dimensionne le butin).
+    pub bots: u16,
+    /// Match sur l'île entière (phases longues) ou sur une zone.
+    pub island: bool,
+}
+
+impl BrMatchInfo {
+    pub const WIRE_SIZE: usize = 8 + 4 + 4 + 4 + 2 + 1;
+    /// Bornes acceptées : le client dimensionne son match dessus, un
+    /// serveur malveillant ne doit pas pouvoir le faire exploser.
+    pub const MAX_BOTS: u16 = 400;
+    pub const MAX_EXTENT: f32 = 1_000_000.0;
+
+    fn write(&self, buf: &mut BytesMut) {
+        buf.put_f32_le(self.center[0]);
+        buf.put_f32_le(self.center[1]);
+        buf.put_f32_le(self.radius);
+        buf.put_u32_le(self.seed);
+        buf.put_u32_le(self.started_ms);
+        buf.put_u16_le(self.bots);
+        buf.put_u8(u8::from(self.island));
+    }
+
+    fn read(cur: &mut &[u8]) -> Result<Self, Error> {
+        if cur.remaining() < Self::WIRE_SIZE {
+            return Err(Error::Network("BrMatchInfo tronqué".into()));
+        }
+        let info = Self {
+            center: [cur.get_f32_le(), cur.get_f32_le()],
+            radius: cur.get_f32_le(),
+            seed: cur.get_u32_le(),
+            started_ms: cur.get_u32_le(),
+            bots: cur.get_u16_le(),
+            island: cur.get_u8() != 0,
+        };
+        // (Les comparaisons écartent aussi les NaN.)
+        let inside = |v: f32| v.abs() <= Self::MAX_EXTENT;
+        if !(inside(info.center[0]) && inside(info.center[1]) && inside(info.radius) && info.radius > 0.0)
+            || info.bots > Self::MAX_BOTS
+        {
+            return Err(Error::Network("BrMatchInfo invalide".into()));
+        }
+        Ok(info)
+    }
 }
 
 /// Métadonnées d'un joueur — nom essentiellement. Diffusé uniquement
@@ -645,6 +741,13 @@ impl Snapshot {
                 MAX_PLAYERS_PER_SNAPSHOT
             )));
         }
+        if self.pickups.len() > MAX_PICKUPS_PER_SNAPSHOT {
+            return Err(Error::Network(format!(
+                "Snapshot: trop d'objets ({} > {})",
+                self.pickups.len(),
+                MAX_PICKUPS_PER_SNAPSHOT
+            )));
+        }
         if self.entities.len() > MAX_ENTITIES_PER_SNAPSHOT {
             return Err(Error::Network(format!(
                 "Snapshot: trop d'entités ({} > {})",
@@ -690,6 +793,14 @@ impl Snapshot {
         buf.put_u8(self.players_info.len() as u8);
         for pi in &self.players_info {
             pi.write(&mut buf);
+        }
+        // Match Battle Royale : un octet de présence, puis ses paramètres.
+        match &self.br {
+            Some(info) => {
+                buf.put_u8(1);
+                info.write(&mut buf);
+            }
+            None => buf.put_u8(0),
         }
         Ok(buf.to_vec())
     }
@@ -764,6 +875,12 @@ impl Snapshot {
         } else {
             Vec::new()
         };
+        // (Absent des snapshots d'une version antérieure : toléré.)
+        let br = if cur.remaining() >= 1 && cur.get_u8() != 0 {
+            Some(BrMatchInfo::read(&mut cur)?)
+        } else {
+            None
+        };
         Ok(Self {
             server_time,
             ack_cmd,
@@ -773,6 +890,7 @@ impl Snapshot {
             pickups,
             events,
             players_info,
+            br,
         })
     }
 }
@@ -865,6 +983,14 @@ pub mod sound_id {
     pub const PICKUP_AMMO: u8 = 3;
     pub const PICKUP_POWERUP: u8 = 4;
     pub const PICKUP_WEAPON: u8 = 5;
+}
+
+/// Valeurs de `PlayerKilled::weapon` quand c'est le décor qui tue (au-delà
+/// des emplacements d'armes).
+pub mod world_kill {
+    pub const VOID: u8 = 20;
+    pub const LAVA: u8 = 21;
+    pub const HURT: u8 = 22;
 }
 
 /// Type d'explosion — pour piloter visuels/audio côté client.
@@ -1305,6 +1431,7 @@ impl SnapshotDelta {
             // players_info hérité de la baseline — change rarement,
             // refresh forcé à chaque full (FULL_SNAPSHOT_INTERVAL).
             players_info: baseline.players_info.clone(),
+            br: baseline.br,
         }
     }
 
@@ -1380,6 +1507,51 @@ impl SnapshotDelta {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod br_info_tests {
+    use super::*;
+
+    #[test]
+    fn br_match_info_round_trips_and_is_inherited_by_deltas() {
+        let info = BrMatchInfo {
+            center: [-1234.5, 98_765.0],
+            radius: 143_940.0,
+            seed: 0xDEAD_BEEF,
+            started_ms: 42_000,
+            bots: 98,
+            island: true,
+        };
+        let full = Snapshot { server_time: 50_000, br: Some(info), ..Default::default() };
+        let back = Snapshot::decode(&full.encode().unwrap()).unwrap();
+        assert_eq!(back.br, Some(info));
+        // Sans match : un seul octet de plus, et `None` au décodage.
+        let none = Snapshot { server_time: 1, ..Default::default() };
+        assert_eq!(Snapshot::decode(&none.encode().unwrap()).unwrap().br, None);
+        // Un delta reconstruit garde le match de sa baseline.
+        let next = Snapshot { server_time: 50_050, br: Some(info), ..Default::default() };
+        let delta = SnapshotDelta::compute_diff(&full, &next);
+        assert_eq!(delta.apply_to_baseline(&full).br, Some(info));
+        // Rayon nul ou non fini : refusé.
+        let mut bad = full.encode().unwrap();
+        let at = bad.len() - BrMatchInfo::WIRE_SIZE + 8;
+        bad[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(Snapshot::decode(&bad).is_err());
+        // Nombre de bots démesuré : refusé aussi.
+        let wild = Snapshot { br: Some(BrMatchInfo { bots: 65_535, ..info }), ..Default::default() };
+        assert!(Snapshot::decode(&wild.encode().unwrap()).is_err());
+    }
+
+    /// Toutes les caisses d'un match sur l'île pillées : le snapshot passe.
+    #[test]
+    fn fully_looted_island_fits_in_a_snapshot() {
+        let pickups = (0..212 * 8).map(|i| PickupState { id: i, available: 0 }).collect::<Vec<_>>();
+        let snap = Snapshot { pickups, ..Default::default() };
+        assert_eq!(Snapshot::decode(&snap.encode().unwrap()).unwrap().pickups.len(), 212 * 8);
+        let too_many = vec![PickupState { id: 0, available: 0 }; MAX_PICKUPS_PER_SNAPSHOT + 1];
+        assert!(Snapshot { pickups: too_many, ..Default::default() }.encode().is_err());
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1529,6 +1701,7 @@ mod tests {
             ],
             events: vec![],
             players_info: vec![],
+            br: None,
         };
         let bytes = snap.encode().unwrap();
         let back = Snapshot::decode(&bytes).unwrap();
@@ -1546,6 +1719,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         };
         let bytes = snap.encode().unwrap();
         let back = Snapshot::decode(&bytes).unwrap();
@@ -1563,6 +1737,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         }
         .encode()
         .unwrap();
@@ -1625,6 +1800,7 @@ mod tests {
             pickups: vec![PickupState { id: 1, available: 1 }],
             events: vec![],
             players_info: vec![],
+            br: None,
         };
         // Delta : seuls les slots 1 et 3 ont bougé.
         let delta = SnapshotDelta {
@@ -1668,6 +1844,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         };
         let current = Snapshot {
             server_time: 2,
@@ -1688,6 +1865,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         };
         let delta = SnapshotDelta::compute_diff(&baseline, &current);
         // Bits attendus : 0 (changé) et 2 (nouveau). Pas le 1.
@@ -1806,6 +1984,7 @@ mod tests {
                 },
             ],
             players_info: vec![],
+            br: None,
         };
         let bytes = snap.encode().unwrap();
         let back = Snapshot::decode(&bytes).unwrap();
@@ -1829,6 +2008,7 @@ mod tests {
                 kind: ExplosionKind::Rocket,
             }],
             players_info: vec![],
+            br: None,
         };
         let delta = SnapshotDelta {
             server_time: 2,
@@ -1879,6 +2059,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         }
         .encode()
         .unwrap();

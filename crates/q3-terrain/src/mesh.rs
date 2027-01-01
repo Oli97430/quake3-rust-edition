@@ -100,10 +100,11 @@ pub struct ChunkCoord {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct TerrainVertex {
     pub pos: [f32; 3],
-    /// Padding f32 pour aligner sur 16 octets (3+1).
-    pub _pad0: f32,
+    /// Ombre portée du décor, `[0, 1]` (occupe l'ancien padding).
+    pub shade: f32,
     pub normal: [f32; 3],
-    pub _pad1: f32,
+    /// Tracé au sol : `> 0` route, `< 0` rivière, dans `[-1, 1]`.
+    pub feature: f32,
     /// Poids splat 4 canaux : roche / sable / végétation / urbain.
     /// Sommé à 1.0 (la classification garantit ça côté pipeline DEM).
     pub splat: [f32; 4],
@@ -188,9 +189,9 @@ impl Terrain {
                 }
                 vertices.push(TerrainVertex {
                     pos: [wx, wy, wz],
-                    _pad0: 0.0,
+                    shade: self.shade.get(gy * self.width + gx).map_or(0.0, |v| *v as f32 / 255.0),
                     normal: [n.x, n.y, n.z],
-                    _pad1: 0.0,
+                    feature: self.feature.get(gy * self.width + gx).map_or(0.0, |v| *v as f32 / 127.0),
                     splat,
                 });
             }
@@ -252,8 +253,12 @@ mod tests {
             height: h,
             samples: vec![s; w * h],
             splat: vec![[200, 50, 0, 5]; w * h],
+            shade: Vec::new(),
+            feature: Vec::new(),
+            source: None,
             meta: TerrainMeta {
                 name: "test".into(),
+                world_scale: 1.0,
                 width: w,
                 height: h,
                 z_min,

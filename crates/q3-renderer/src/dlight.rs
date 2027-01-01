@@ -180,6 +180,15 @@ impl DlightSet {
         self.dlights.is_empty()
     }
 
+    /// Les mêmes, pour les surfaces qui lisent les lumières locales
+    /// (relief, décor, véhicules, personnages), les plus récentes d'abord.
+    pub fn local_lights(&self, now: f32) -> impl Iterator<Item = crate::local_light::LocalLight> + '_ {
+        self.dlights.iter().rev().take(MAX_DLIGHTS).filter_map(move |d| {
+            let k = d.intensity_at(now)?;
+            Some(crate::local_light::LocalLight::point(d.center, d.radius, d.color.map(|c| c * k), 0.10))
+        })
+    }
+
     /// Écrit les dlights vivantes dans l'uniform buffer pour la frame
     /// courante.  Si plus de `MAX_DLIGHTS` sont actives, on garde les
     /// `MAX_DLIGHTS` plus récentes (ordre d'insertion).

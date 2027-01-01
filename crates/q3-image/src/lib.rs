@@ -22,6 +22,8 @@ use q3_filesystem::Vfs;
 use std::sync::Arc;
 use tracing::{debug, warn};
 
+pub mod vector;
+
 /// Image RGBA 8 bits prête à être uploadée au GPU.
 #[derive(Debug, Clone)]
 pub struct Image {
