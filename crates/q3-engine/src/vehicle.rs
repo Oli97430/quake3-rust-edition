@@ -1,4 +1,4 @@
-//! Buggy tout-terrain pour traverser l'île de la Réunion.
+//! Véhicules pour traverser l'île de la Réunion : buggy, pick-up, vedette.
 //!
 //! Conduite « arcade » : accélération franche, direction qui se durcit
 //! avec la vitesse, pentes qui freinent ou emportent, gués lents. Le
@@ -6,31 +6,19 @@
 //! quatre points du sol. Fonction pure de l'état et des commandes : le
 //! moteur fournit la hauteur du sol par une fermeture.
 
-use crate::skydive::Blocks;
 use glam::Vec3;
 
-/// Vitesse de pointe sur route, en marche avant (u/s).
+/// Vitesse de pointe du plus rapide des véhicules, sur route (u/s).
 pub const TOP_SPEED: f32 = 2000.0;
-/// Vitesse de pointe hors route.
-pub const OFFROAD_SPEED: f32 = 1300.0;
 const REVERSE_SPEED: f32 = 500.0;
 /// Vitesse maximale dans l'eau (gué).
 const FORD_SPEED: f32 = 260.0;
-/// Empattement et demi-voie (u).
-const WHEEL_BASE: f32 = 58.0;
-const HALF_TRACK: f32 = 34.0;
+/// Débattement d'une roue de part et d'autre du repos (u).
+const TRAVEL: f32 = 7.0;
 /// Rayon d'une roue.
 pub const WHEEL_RADIUS: f32 = 17.0;
 /// Distance jusqu'à laquelle on peut monter à bord.
 pub const BOARD_REACH: f32 = 170.0;
-
-/// Positions des quatre roues en repère véhicule (X vers l'avant).
-pub const WHEELS: [[f32; 3]; 4] = [
-    [WHEEL_BASE, HALF_TRACK + 6.0, WHEEL_RADIUS],
-    [WHEEL_BASE, -HALF_TRACK - 6.0, WHEEL_RADIUS],
-    [-WHEEL_BASE, HALF_TRACK + 6.0, WHEEL_RADIUS],
-    [-WHEEL_BASE, -HALF_TRACK - 6.0, WHEEL_RADIUS],
-];
 
 /// Commandes du conducteur pour un pas.
 #[derive(Debug, Clone, Copy, Default)]
@@ -47,14 +35,72 @@ pub struct Drive {
 
 /// Vitesse de pointe d'un bateau en eau libre.
 pub const BOAT_SPEED: f32 = 1500.0;
-/// Solidité d'un véhicule neuf.
-pub const FULL_HEALTH: f32 = 220.0;
-
 /// Genre de véhicule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    /// Léger et vif.
     Buggy,
+    /// Plus lent, mais encaisse bien davantage et grimpe mieux.
+    Pickup,
     Boat,
+}
+
+/// Ce qui distingue un véhicule d'un autre.
+struct Spec {
+    /// Vitesse de pointe sur route, puis hors route.
+    top: f32,
+    offroad: f32,
+    accel: f32,
+    /// Part de la pente qui le retient.
+    weight: f32,
+    health: f32,
+    /// Demi-empattement, demi-voie, rayon de roue.
+    base: f32,
+    track: f32,
+    wheel: f32,
+}
+
+impl Kind {
+    fn spec(self) -> Spec {
+        match self {
+            Kind::Buggy => Spec { top: TOP_SPEED, offroad: 1300.0, accel: 1300.0, weight: 1.0, health: 220.0, base: 58.0, track: 40.0, wheel: WHEEL_RADIUS },
+            Kind::Pickup => Spec { top: 1750.0, offroad: 1150.0, accel: 1050.0, weight: 0.75, health: 380.0, base: 72.0, track: 41.0, wheel: 20.0 },
+            Kind::Boat => Spec { top: BOAT_SPEED, offroad: BOAT_SPEED, accel: 1400.0, weight: 0.0, health: 220.0, base: 58.0, track: 30.0, wheel: WHEEL_RADIUS },
+        }
+    }
+
+    /// Nom du modèle chargé dans le moteur de rendu.
+    pub fn model(self) -> &'static str {
+        match self {
+            Kind::Buggy => "veh_buggy",
+            Kind::Pickup => "veh_pickup",
+            Kind::Boat => "veh_boat",
+        }
+    }
+
+    /// Nom affiché au joueur.
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Buggy => "BUGGY",
+            Kind::Pickup => "PICKUP",
+            Kind::Boat => "BOAT",
+        }
+    }
+
+    /// Solidité à l'état neuf.
+    pub fn full_health(self) -> f32 {
+        self.spec().health
+    }
+
+    pub fn top_speed(self) -> f32 {
+        self.spec().top
+    }
+
+    /// Centres des roues, en repère véhicule : les deux avant d'abord.
+    pub fn wheels(self) -> [[f32; 3]; 4] {
+        let Spec { base, track, wheel, .. } = self.spec();
+        [[base, track, wheel], [base, -track, wheel], [-base, track, wheel], [-base, -track, wheel]]
+    }
 }
 
 /// Un véhicule posé sur l'île.
@@ -75,13 +121,19 @@ pub struct Vehicle {
     /// Angle des roues (rotation) et braquage courant des roues avant.
     pub wheel_spin: f32,
     pub steer: f32,
+    /// Course de chaque roue sur sa suspension (u).
+    travel: [f32; 4],
+    /// La caisse plonge au freinage et penche en virage (radians).
+    lean: glam::Vec2,
+    /// Vitesse au pas précédent, pour en tirer l'accélération.
+    last_speed: f32,
 }
 
 impl Vehicle {
     pub fn new(pos: Vec3, yaw: f32) -> Self {
         Self {
             kind: Kind::Buggy,
-            health: FULL_HEALTH,
+            health: Kind::Buggy.full_health(),
             pos,
             yaw,
             speed: 0.0,
@@ -89,7 +141,16 @@ impl Vehicle {
             roll: 0.0,
             wheel_spin: 0.0,
             steer: 0.0,
+            travel: [0.0; 4],
+            lean: glam::Vec2::ZERO,
+            last_speed: 0.0,
         }
+    }
+
+    /// Pick-up, ou buggy deux fois sur trois selon le rang `k`.
+    pub fn land(k: usize, pos: Vec3, yaw: f32) -> Self {
+        let kind = if k % 3 == 1 { Kind::Pickup } else { Kind::Buggy };
+        Self { kind, health: kind.full_health(), ..Self::new(pos, yaw) }
     }
 
     /// Bateau à moteur, à flot en `pos`.
@@ -123,31 +184,24 @@ impl Vehicle {
         if self.kind == Kind::Boat {
             return self.step_boat(d, ground, sea, dt);
         }
-        let h = self.heading();
-        let right = Vec3::new(h.y, -h.x, 0.0);
+        let spec = self.kind.spec();
         let at = |p: Vec3| ground(p.x, p.y);
-        // Assiette : pente sous l'empattement et sous la voie.
-        let (front, back) = (at(self.pos + h * WHEEL_BASE), at(self.pos - h * WHEEL_BASE));
-        let (rz, lz) = (at(self.pos + right * HALF_TRACK), at(self.pos - right * HALF_TRACK));
-        let slope = (front - back) / (2.0 * WHEEL_BASE);
-        let k = (10.0 * dt).min(1.0);
-        self.pitch += (slope.atan() - self.pitch) * k;
-        self.roll += (((rz - lz) / (2.0 * HALF_TRACK)).atan() - self.roll) * k;
+        let slope = self.settle(&ground, dt);
 
         // Moteur, frein, résistances.
         let wading = at(self.pos) < sea - 12.0;
         let top = if wading {
             FORD_SPEED
         } else if d.road {
-            TOP_SPEED
+            spec.top
         } else {
-            OFFROAD_SPEED
+            spec.offroad
         };
         let throttle = d.throttle.clamp(-1.0, 1.0);
         let mut accel = 0.0;
         if throttle > 0.05 {
             // Le couple s'épuise en approchant de la vitesse de pointe.
-            accel += 1300.0 * throttle * (1.0 - (self.speed / top).clamp(0.0, 1.0));
+            accel += spec.accel * throttle * (1.0 - (self.speed / top).clamp(0.0, 1.0));
             if self.speed < 0.0 {
                 accel += 1600.0; // on freine avant de repartir
             }
@@ -155,7 +209,7 @@ impl Vehicle {
             accel += if self.speed > 30.0 { -1800.0 } else { 700.0 * throttle };
         }
         // La pente tire le véhicule (gravité le long du cap).
-        accel -= 800.0 * slope / (1.0 + slope * slope).sqrt();
+        accel -= 800.0 * spec.weight * slope / (1.0 + slope * slope).sqrt();
         self.speed += accel * dt;
         // Roulement + air ; frein à main ; eau.
         // (Gaz coupés, le frein moteur ralentit franchement.)
@@ -165,7 +219,7 @@ impl Vehicle {
         if throttle.abs() <= 0.05 && self.speed.abs() < 12.0 && slope.abs() < 0.12 {
             self.speed = 0.0;
         }
-        self.speed = self.speed.clamp(-REVERSE_SPEED, TOP_SPEED);
+        self.speed = self.speed.clamp(-REVERSE_SPEED, spec.top);
 
         // Direction : vive à basse vitesse, douce à fond ; nulle à l'arrêt.
         self.steer += (d.steer.clamp(-1.0, 1.0) - self.steer) * (8.0 * dt).min(1.0);
@@ -175,7 +229,36 @@ impl Vehicle {
 
         self.pos += self.heading() * self.speed * dt;
         self.pos.z = at(self.pos).max(sea - 26.0);
-        self.wheel_spin += self.speed / WHEEL_RADIUS * dt;
+    }
+
+    /// Pose la caisse et les roues sur le relief, fait tourner les roues
+    /// et jouer les suspensions. Renvoie la pente le long du cap. (Seul,
+    /// pour les véhicules dont la position vient du serveur.)
+    pub fn settle(&mut self, ground: &impl Fn(f32, f32) -> f32, dt: f32) -> f32 {
+        let Spec { base, track, wheel, .. } = self.kind.spec();
+        let h = self.heading();
+        let right = Vec3::new(h.y, -h.x, 0.0);
+        let at = |p: Vec3| ground(p.x, p.y);
+        let (front, back) = (at(self.pos + h * base), at(self.pos - h * base));
+        let (rz, lz) = (at(self.pos + right * track), at(self.pos - right * track));
+        let slope = (front - back) / (2.0 * base);
+        let k = (10.0 * dt).min(1.0);
+        self.pitch += (slope.atan() - self.pitch) * k;
+        self.roll += (((rz - lz) / (2.0 * track)).atan() - self.roll) * k;
+        self.wheel_spin += self.speed / wheel * dt;
+        // Chaque roue rejoint le sol, dans la limite de son débattement.
+        let chassis = self.chassis();
+        for (i, w) in self.kind.wheels().into_iter().enumerate() {
+            let foot = chassis.transform_point3(Vec3::new(w[0], w[1], 0.0));
+            let gap = (at(foot) - foot.z).clamp(-TRAVEL, TRAVEL);
+            self.travel[i] += (gap - self.travel[i]) * (18.0 * dt).min(1.0);
+        }
+        let push = ((self.speed - self.last_speed) / dt.max(1e-3) / 1800.0).clamp(-1.0, 1.0);
+        self.last_speed = self.speed;
+        let drift = self.steer * (self.speed / TOP_SPEED).clamp(-1.0, 1.0);
+        let goal = glam::Vec2::new(push * 0.045, -drift * 0.11);
+        self.lean += (goal - self.lean) * (7.0 * dt).min(1.0);
+        slope
     }
 
     /// Pas d'un bateau : il flotte à la surface, file en eau libre et
@@ -215,10 +298,17 @@ impl Vehicle {
     /// Après un pas parti de `before` : si les obstacles repoussent le
     /// véhicule (`push_out(corps, vitesse)`), il glisse le long et son cap
     /// suit la déviation ; s'il bute de face, il pivote pour contourner.
-    pub fn collide(&mut self, before: Vec3, push_out: impl FnOnce(&mut Vec3, &mut Vec3), dt: f32) {
-        let mut hull = self.pos + Vec3::Z * 24.0;
-        let mut vel = self.heading() * self.speed;
-        push_out(&mut hull, &mut vel);
+    /// On sonde le nez, le milieu et l'arrière : la caisse est longue.
+    pub fn collide(&mut self, before: Vec3, push_out: impl Fn(&mut Vec3, &mut Vec3), dt: f32) {
+        let h = self.heading();
+        let mut hull = self.pos;
+        let mut vel = h * self.speed;
+        for along in [0.0, self.kind.spec().base, -self.kind.spec().base] {
+            let probe = hull + h * along + Vec3::Z * 24.0;
+            let mut body = probe;
+            push_out(&mut body, &mut vel);
+            hull += (body - probe).truncate().extend(0.0);
+        }
         if (hull - self.pos).truncate().length() <= 0.5 {
             return;
         }
@@ -245,91 +335,21 @@ impl Vehicle {
         glam::Mat4::from_rotation_translation(rot, self.pos)
     }
 
-    /// Matrice locale de la roue `i` (braquage à l'avant, rotation).
+    /// Matrice monde de la caisse : le châssis, plus le jeu des suspensions.
+    pub fn body(&self) -> glam::Mat4 {
+        let up = glam::Mat4::from_translation(Vec3::Z * 20.0);
+        let lean = glam::Quat::from_rotation_y(-self.lean.x) * glam::Quat::from_rotation_x(self.lean.y);
+        self.chassis() * up * glam::Mat4::from_quat(lean) * up.inverse()
+    }
+
+    /// Matrice locale de la roue `i` (suspension, braquage, rotation).
     pub fn wheel_local(&self, i: usize) -> glam::Mat4 {
         let steer = if i < 2 { -self.steer * 0.45 } else { 0.0 };
-        glam::Mat4::from_translation(Vec3::from(WHEELS[i]))
+        glam::Mat4::from_translation(Vec3::from(self.kind.wheels()[i]) + Vec3::Z * self.travel[i])
             * glam::Mat4::from_rotation_z(steer)
             * glam::Mat4::from_rotation_y(self.wheel_spin)
+            * glam::Mat4::from_scale(Vec3::splat(self.kind.spec().wheel / WHEEL_RADIUS))
     }
-}
-
-/// Châssis du buggy : nez vers +X, posé sur son origine, Z vers le haut.
-pub fn buggy_mesh() -> q3_model::glb::GlbMesh {
-    let mut m = Blocks::new();
-    let (body, dark, frame, seat, lamp) = (
-        [214, 96, 30, 255],
-        [40, 42, 48, 255],
-        [70, 74, 82, 255],
-        [120, 70, 40, 255],
-        [255, 240, 170, 255],
-    );
-    // Plancher, capot effilé, plateau arrière.
-    m.add([0.0, 0.0, 22.0], [72.0, 30.0, 5.0], 1.0, dark);
-    m.add([52.0, 0.0, 34.0], [30.0, 28.0, 9.0], 0.6, body);
-    m.add([-50.0, 0.0, 32.0], [26.0, 30.0, 7.0], 1.0, body);
-    // Flancs bas et pare-chocs.
-    for side in [-1.0_f32, 1.0] {
-        m.add([0.0, side * 31.0, 31.0], [44.0, 2.5, 7.0], 1.0, body);
-        m.add([78.0, side * 20.0, 36.0], [3.0, 5.0, 5.0], 1.0, lamp);
-    }
-    m.add([84.0, 0.0, 24.0], [4.0, 34.0, 5.0], 1.0, frame);
-    m.add([-80.0, 0.0, 24.0], [4.0, 34.0, 5.0], 1.0, frame);
-    // Sièges et volant.
-    for side in [-1.0_f32, 1.0] {
-        m.add([-8.0, side * 15.0, 33.0], [12.0, 11.0, 4.0], 1.0, seat);
-        m.add([-21.0, side * 15.0, 46.0], [3.0, 11.0, 14.0], 1.0, seat);
-    }
-    m.add([20.0, 15.0, 46.0], [2.0, 8.0, 8.0], 1.0, dark);
-    // Arceau : quatre montants et le toit en tubes.
-    for (x, top) in [(26.0_f32, 78.0_f32), (-34.0, 82.0)] {
-        for side in [-1.0_f32, 1.0] {
-            m.add([x, side * 29.0, (top + 30.0) * 0.5], [2.5, 2.5, (top - 30.0) * 0.5], 1.0, frame);
-        }
-        m.add([x, 0.0, top], [2.5, 31.0, 2.5], 1.0, frame);
-    }
-    for side in [-1.0_f32, 1.0] {
-        m.add([-4.0, side * 29.0, 80.0], [32.0, 2.5, 2.5], 1.0, frame);
-    }
-    // Roue de secours à l'arrière.
-    m.add([-78.0, 0.0, 46.0], [5.0, 14.0, 14.0], 1.0, dark);
-    m.finish()
-}
-
-/// Bateau à moteur : coque effilée vers +X, posée sur la ligne de
-/// flottaison (origine), pare-brise et moteur hors-bord.
-pub fn boat_mesh() -> q3_model::glb::GlbMesh {
-    let mut m = Blocks::new();
-    let (hull, deck, dark, glass, seat) = (
-        [236, 238, 240, 255],
-        [176, 130, 74, 255],
-        [40, 42, 48, 255],
-        [120, 170, 200, 255],
-        [200, 60, 40, 255],
-    );
-    // Coque : arrière carré, étrave effilée.
-    m.add([-30.0, 0.0, 6.0], [60.0, 34.0, 14.0], 1.0, hull);
-    m.add([70.0, 0.0, 6.0], [42.0, 34.0, 14.0], 0.15, hull);
-    m.add([-30.0, 0.0, 21.0], [58.0, 30.0, 1.5], 1.0, deck);
-    m.add([-30.0, 0.0, 15.0], [61.0, 35.0, 2.0], 1.0, seat);
-    // Pare-brise, banquette, moteur.
-    m.add([22.0, 0.0, 34.0], [2.0, 28.0, 11.0], 1.0, glass);
-    m.add([-36.0, 0.0, 28.0], [10.0, 24.0, 5.0], 1.0, seat);
-    m.add([-98.0, 0.0, 18.0], [9.0, 9.0, 18.0], 1.0, dark);
-    m.finish()
-}
-
-/// Roue : pneu octogonal approché par trois pavés croisés, axe Y,
-/// centrée sur l'origine.
-pub fn wheel_mesh() -> q3_model::glb::GlbMesh {
-    let mut m = Blocks::new();
-    let (tyre, rim) = ([30, 30, 34, 255], [170, 174, 180, 255]);
-    let r = WHEEL_RADIUS;
-    m.add([0.0, 0.0, 0.0], [r, 7.0, r * 0.42], 1.0, tyre);
-    m.add([0.0, 0.0, 0.0], [r * 0.42, 7.0, r], 1.0, tyre);
-    m.add([0.0, 0.0, 0.0], [r * 0.74, 7.0, r * 0.74], 1.0, tyre);
-    m.add([0.0, 0.0, 0.0], [r * 0.4, 8.0, r * 0.4], 1.0, rim);
-    m.finish()
 }
 
 #[cfg(test)]
@@ -375,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn water_is_a_slow_ford_and_models_are_sane() {
+    fn water_is_a_slow_ford() {
         let mut v = Vehicle::new(Vec3::ZERO, 0.0);
         let mut t = 0.0;
         while t < 8.0 {
@@ -400,10 +420,21 @@ mod tests {
         assert!((b.pos.z + 4.0).abs() < 0.01);
         // Solidité : le coup de grâce est signalé une seule fois.
         assert!(!b.damage(100.0) && b.damage(500.0) && !b.damage(10.0) && b.wrecked());
-        assert!(boat_mesh().vertices.len() > 100);
-        let (body, wheel) = (buggy_mesh(), wheel_mesh());
-        assert!(body.vertices.len() > 200 && body.indices.len() % 3 == 0);
-        assert!(body.bounds_min[2] >= 0.0 && body.bounds_max[0] > 70.0);
-        assert!((wheel.bounds_max[2] - WHEEL_RADIUS).abs() < 0.5);
+    }
+
+    #[test]
+    fn suspension_follows_the_ground_and_settles() {
+        // Une bosse sous la roue avant gauche seulement.
+        let bump = |x: f32, y: f32| if x > 30.0 && y > 20.0 { 5.0 } else { 0.0 };
+        let mut v = Vehicle::new(Vec3::ZERO, 0.0);
+        run(&mut v, Drive::default(), bump, 2.0);
+        let z = |v: &Vehicle, i: usize| (v.chassis() * v.wheel_local(i)).w_axis.z;
+        assert!(z(&v, 0) > z(&v, 1) + 2.0, "roue levée par la bosse");
+        assert!((z(&v, 0) - 5.0 - WHEEL_RADIUS).abs() < 1.5, "roue posée : {}", z(&v, 0));
+        assert!(v.body().abs_diff_eq(v.chassis(), 1e-2), "caisse au repos");
+        // Le pick-up est plus solide et moins rapide.
+        let p = Vehicle::land(1, Vec3::ZERO, 0.0);
+        assert_eq!(p.kind, Kind::Pickup);
+        assert!(p.health > v.health && p.kind.top_speed() < v.kind.top_speed());
     }
 }

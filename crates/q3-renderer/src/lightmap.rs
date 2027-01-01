@@ -49,9 +49,7 @@ impl LightmapArray {
                 continue;
             };
             for (i, chunk) in rgb.chunks_exact(3).enumerate() {
-                rgba[i * 4] = overbright(chunk[0]);
-                rgba[i * 4 + 1] = overbright(chunk[1]);
-                rgba[i * 4 + 2] = overbright(chunk[2]);
+                rgba[i * 4..i * 4 + 3].copy_from_slice(chunk);
                 rgba[i * 4 + 3] = 255;
             }
             queue.write_texture(
@@ -76,7 +74,7 @@ impl LightmapArray {
         }
 
         // Couche blanche de fallback.
-        rgba.fill(255);
+        rgba.fill(NEUTRAL);
         queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &texture,
@@ -124,10 +122,8 @@ impl LightmapArray {
     }
 }
 
-/// Approche "overbright" de Q3 : les lightmaps sont encodées à 0.5× leur
-/// valeur réelle, pour laisser de la marge aux shaders additifs. On les
-/// doublé au décodage (clamp 255).
-#[inline]
-fn overbright(v: u8) -> u8 {
-    v.saturating_mul(2)
-}
+/// Valeur de lightmap qui laisse la texture telle quelle, une fois passée
+/// par `baked_light` (material.wgsl, world.wgsl) : `6v / (1 + 1,9v) = 1`.
+/// Les lightmaps restent brutes ici ; c'est le shader qui leur rend leur
+/// éclat (Q3 les multiplie par 4 ; un peu plus dans l'ombre), sans couper les hautes lumières.
+const NEUTRAL: u8 = 62;

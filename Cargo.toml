@@ -58,7 +58,6 @@ bytes = "1.7"
 image = { version = "0.25", default-features = false, features = ["tga", "jpeg", "png"] }
 
 # bitmap font for console/HUD text
-font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
 
 # glTF 2.0 / GLB binary format — pour les meshes modernes (drones, props).
 # Default-features désactivées pour ne pas tirer image/extras.

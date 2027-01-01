@@ -128,6 +128,8 @@ pub struct Md3Gpu {
     pub model: Arc<Md3>,
     /// Nom logique (chemin VFS) — debug / cache key.
     pub path: String,
+    /// Version détaillée, pour les personnages et leurs armes.
+    pub character: Option<crate::character::CharacterMesh>,
 }
 
 impl Md3Gpu {
@@ -160,14 +162,30 @@ struct Md3Instance {
     light: Option<EntityLight>,
 }
 
+/// `blendFunc add` de Q3.
+const ADDITIVE: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
 /// Cache + pipeline + deux queues (world + overlay/viewmodel).
 pub struct Md3Renderer {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     pipeline: wgpu::RenderPipeline,
+    glow_pipeline: wgpu::RenderPipeline,
     /// Bind group layout pour l'uniform "model + color + lerp" (group 1).
     model_bgl: wgpu::BindGroupLayout,
     by_path: HashMap<String, Arc<Md3Gpu>>,
+    pub(crate) characters: crate::character::CharacterRenderer,
 
     /// Instances "monde" (pickups, persos).
     world_instances: Vec<Md3Instance>,
@@ -186,8 +204,13 @@ impl Md3Renderer {
         queue: Arc<wgpu::Queue>,
         camera_bgl: &wgpu::BindGroupLayout,
         material_bgl: &wgpu::BindGroupLayout,
+        shadow_bgl: &wgpu::BindGroupLayout,
+        shadow_pass_bgl: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
     ) -> Self {
+        let characters = crate::character::CharacterRenderer::new(
+            &device, &queue, camera_bgl, material_bgl, shadow_bgl, shadow_pass_bgl,
+        );
         let model_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("md3-model-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -213,8 +236,10 @@ impl Md3Renderer {
             push_constant_ranges: &[],
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("md3-pipeline"),
+        // `glow` : surfaces additives (flammes, halos), sans écrire la
+        // profondeur et visibles des deux côtés.
+        let build = |glow: bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(if glow { "md3-glow-pipeline" } else { "md3-pipeline" }),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -229,23 +254,19 @@ impl Md3Renderer {
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 strip_index_format: None,
-                // MD3 triangles sont CCW une fois les vertices lus selon la
-                // convention du format. Historiquement on déclarait `Cw` parce
-                // que notre ancienne `view_matrix` avait det=-1 (miroir
-                // horizontal), ce qui inversait le sens de parcours en écran.
-                // Depuis la correction de `camera.rs` (col. LEFT = -basis.right),
-                // la view est orthogonale propre (det=+1) : on s'aligne donc
-                // sur la convention CCW partagée avec toutes les autres
-                // pipelines (monde, décals, particules, sky, beam, text…).
+                // Vus de l'extérieur, les triangles MD3 tournent dans le sens
+                // **horaire** (Q3 les dessine avec `glCullFace(GL_FRONT)`).
+                // Écarter les faces arrière montrait l'intérieur des
+                // modèles : le creux du dos à la place du visage.
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode: (!glow).then_some(wgpu::Face::Front),
                 polygon_mode: wgpu::PolygonMode::Fill,
                 unclipped_depth: false,
                 conservative: false,
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
-                depth_write_enabled: true,
+                depth_write_enabled: !glow,
                 depth_compare: wgpu::CompareFunction::Less,
                 stencil: Default::default(),
                 bias: Default::default(),
@@ -253,24 +274,27 @@ impl Md3Renderer {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs_main",
+                entry_point: if glow { "fs_glow" } else { "fs_main" },
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(if glow { ADDITIVE } else { wgpu::BlendState::ALPHA_BLENDING }),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
             multiview: None,
             cache: None,
         });
+        let (pipeline, glow_pipeline) = (build(false), build(true));
 
         Self {
             device,
             queue,
             pipeline,
+            glow_pipeline,
             model_bgl,
             by_path: HashMap::new(),
+            characters,
             world_instances: Vec::new(),
             overlay_instances: Vec::new(),
             uniform_buffers: Vec::new(),
@@ -321,10 +345,13 @@ impl Md3Renderer {
             }
             surfaces.push(gpu_surf);
         }
+        let character = crate::character::is_character_path(path)
+            .then(|| self.characters.build_mesh(&self.device, &md3, key.starts_with("models/players/")));
         let gpu = Arc::new(Md3Gpu {
             surfaces,
             model: md3,
             path: path.to_string(),
+            character,
         });
         self.by_path.insert(key, gpu.clone());
         Ok(gpu)
@@ -439,33 +466,37 @@ impl Md3Renderer {
     }
 
     pub fn begin_frame(&mut self) {
+        self.characters.clear();
         self.world_instances.clear();
         self.overlay_instances.clear();
     }
 
     pub fn world_count(&self) -> usize {
-        self.world_instances.len()
+        self.world_instances.len() + self.characters.len()
     }
 
     pub fn overlay_count(&self) -> usize {
         self.overlay_instances.len()
     }
 
-    /// Écrit les uniforms et dessine les instances *world*.
+    /// Écrit les uniforms et dessine les personnages puis les instances
+    /// *world*. `shadow` : lecture de la carte d'ombre du soleil.
     pub fn flush_world<'a>(
         &'a mut self,
         pass: &mut wgpu::RenderPass<'a>,
+        shadow: &'a wgpu::BindGroup,
         mats: &mut MaterialCache,
     ) {
+        self.ensure_uniform_capacity(self.world_instances.len() + self.overlay_instances.len());
+        self.characters.draw(pass, shadow, mats);
         if self.world_instances.is_empty() {
             return;
         }
-        self.ensure_uniform_capacity(self.world_instances.len() + self.overlay_instances.len());
         Self::write_uniforms(&self.queue, &self.uniform_buffers, &self.world_instances, 0);
         Self::flush_range(
             pass,
             mats,
-            &self.pipeline,
+            (&self.pipeline, &self.glow_pipeline),
             &self.world_instances,
             &self.uniform_bgs,
             0,
@@ -496,7 +527,7 @@ impl Md3Renderer {
         Self::flush_range(
             pass,
             mats,
-            &self.pipeline,
+            (&self.pipeline, &self.glow_pipeline),
             &self.overlay_instances,
             &self.uniform_bgs,
             base,
@@ -541,39 +572,50 @@ impl Md3Renderer {
     fn flush_range<'a>(
         pass: &mut wgpu::RenderPass<'a>,
         mats: &mut MaterialCache,
-        pipeline: &'a wgpu::RenderPipeline,
+        (pipeline, glow_pipeline): (&'a wgpu::RenderPipeline, &'a wgpu::RenderPipeline),
         instances: &'a [Md3Instance],
         uniform_bgs: &'a [wgpu::BindGroup],
         base: usize,
     ) {
-        pass.set_pipeline(pipeline);
-        for (i, inst) in instances.iter().enumerate() {
-            pass.set_bind_group(1, &uniform_bgs[base + i], &[]);
-            for surf in &inst.mesh.surfaces {
-                // **Surface dégénérée** (v0.10.3) — un MD3 corrompu peut
-                // exposer une surface à 0 frame ou 0 index : slicer alors
-                // `frames_buffer` (vide) sur `frame_stride` déclenche une
-                // erreur de validation wgpu. On skip proprement.
-                if surf.num_frames == 0 || surf.index_count == 0 {
-                    continue;
+        // Les surfaces additives viennent après toutes les opaques.
+        let mut has_glow = false;
+        for glow in [false, true] {
+            if glow && !has_glow {
+                break;
+            }
+            pass.set_pipeline(if glow { glow_pipeline } else { pipeline });
+            for (i, inst) in instances.iter().enumerate() {
+                pass.set_bind_group(1, &uniform_bgs[base + i], &[]);
+                for surf in &inst.mesh.surfaces {
+                    // **Surface dégénérée** (v0.10.3) — un MD3 corrompu peut
+                    // exposer une surface à 0 frame ou 0 index : slicer alors
+                    // `frames_buffer` (vide) sur `frame_stride` déclenche une
+                    // erreur de validation wgpu. On skip proprement.
+                    if surf.num_frames == 0 || surf.index_count == 0 {
+                        continue;
+                    }
+                    let mat = mats.resolve(&surf.shader_name);
+                    if (mat.blend_class == crate::material::BlendClass::Additive) != glow {
+                        has_glow |= !glow;
+                        continue;
+                    }
+                    pass.set_bind_group(2, &mat.bind_group, &[]);
+                    let fa = inst.frame_a.min(surf.num_frames.saturating_sub(1));
+                    let fb = inst.frame_b.min(surf.num_frames.saturating_sub(1));
+                    let off_a = (fa as u64) * surf.frame_stride;
+                    let off_b = (fb as u64) * surf.frame_stride;
+                    pass.set_vertex_buffer(
+                        0,
+                        surf.frames_buffer.slice(off_a..off_a + surf.frame_stride),
+                    );
+                    pass.set_vertex_buffer(
+                        1,
+                        surf.frames_buffer.slice(off_b..off_b + surf.frame_stride),
+                    );
+                    pass.set_vertex_buffer(2, surf.uv_buffer.slice(..));
+                    pass.set_index_buffer(surf.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..surf.index_count, 0, 0..1);
                 }
-                let mat = mats.resolve(&surf.shader_name);
-                pass.set_bind_group(2, &mat.bind_group, &[]);
-                let fa = inst.frame_a.min(surf.num_frames.saturating_sub(1));
-                let fb = inst.frame_b.min(surf.num_frames.saturating_sub(1));
-                let off_a = (fa as u64) * surf.frame_stride;
-                let off_b = (fb as u64) * surf.frame_stride;
-                pass.set_vertex_buffer(
-                    0,
-                    surf.frames_buffer.slice(off_a..off_a + surf.frame_stride),
-                );
-                pass.set_vertex_buffer(
-                    1,
-                    surf.frames_buffer.slice(off_b..off_b + surf.frame_stride),
-                );
-                pass.set_vertex_buffer(2, surf.uv_buffer.slice(..));
-                pass.set_index_buffer(surf.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..surf.index_count, 0, 0..1);
             }
         }
     }
@@ -604,7 +646,7 @@ impl Md3Renderer {
     }
 
     pub fn instance_count(&self) -> usize {
-        self.world_instances.len() + self.overlay_instances.len()
+        self.world_instances.len() + self.overlay_instances.len() + self.characters.len()
     }
 }
 
@@ -662,9 +704,12 @@ fn load_default_skin(vfs: &Vfs, md3_path: &str) -> Option<HashMap<String, String
     }
 }
 
-fn decode_normal(packed: u16) -> Vec3 {
-    let lat = (packed & 0xFF) as f32 * (core::f32::consts::TAU / 255.0);
-    let lng = ((packed >> 8) & 0xFF) as f32 * (core::f32::consts::TAU / 255.0);
+pub(crate) fn decode_normal(packed: u16) -> Vec3 {
+    // Octet bas = angle depuis le zénith, octet haut = azimut (comme
+    // `LerpMeshVertexes` dans Q3). Les lire à l'envers donne des normales
+    // sans rapport avec la surface.
+    let lng = (packed & 0xFF) as f32 * (core::f32::consts::TAU / 255.0);
+    let lat = ((packed >> 8) & 0xFF) as f32 * (core::f32::consts::TAU / 255.0);
     let (sl, cl) = lat.sin_cos();
     let (sg, cg) = lng.sin_cos();
     Vec3::new(cl * sg, sl * sg, cg)

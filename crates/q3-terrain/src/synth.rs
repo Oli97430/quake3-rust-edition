@@ -118,6 +118,19 @@ fn ang_window(theta_deg: f32, center_deg: f32, half_width: f32) -> f32 {
     1.0 - smoothstep(half_width * 0.6, half_width, d)
 }
 
+/// Littoral de la Réunion en `n` points (unités monde), dans le sens
+/// trigonométrique depuis l'est : sert aux cartes dessinées par le menu.
+pub fn reunion_coast(n: usize) -> Vec<(f32, f32)> {
+    let island = Ctx::new(&TerrainMeta::reunion_default());
+    (0..n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            let r = island.coast_radius(a) * island.scale;
+            (a.cos() * r, a.sin() * r)
+        })
+        .collect()
+}
+
 // ─── Profil de côte ────────────────────────────────────────────────────
 
 /// Un POI est-il posé sur le littoral ?
@@ -538,9 +551,9 @@ impl Ctx {
         let scree = smoothstep(0.62, 0.85, fbm(x * 0.003, y * 0.003, 91, 3))
             * smoothstep(350.0, 700.0, z_rel);
         let rock_w = high.max(lava).max(scree * 0.7).max(beach * wild);
-        // Pas de sol urbain : les villes ne sont pas bâties pour le moment
-        // (demande du 2026-12-20), la végétation recouvre leur emprise. Le
-        // relief y reste aplani (`urban_w`), prêt à accueillir du bâti.
+        // Pas de sol urbain : ce sont des villes-jardins, l'herbe pousse
+        // entre les maisons. Rues et bâtiments viennent de `town`, et le
+        // relief est aplani sous eux (`urban_w`).
         let urban = 0.0_f32;
         let veg_w = ((1.0 - rock_w) * (1.0 - sand_w)).max(0.0);
         let total = rock_w + sand_w + veg_w + 1e-4;
@@ -574,11 +587,20 @@ pub struct Ground {
 /// que ce qui entoure le joueur.
 pub struct Island {
     ctx: Ctx,
+    towns: crate::town::Towns,
 }
 
 impl Island {
     pub fn new(meta: &TerrainMeta) -> Self {
-        Self { ctx: Ctx::new(meta) }
+        let ctx = Ctx::new(meta);
+        // (Lieux en coordonnées monde, comme partout hors de `Ctx`.)
+        let towns = crate::town::Towns::new(&meta.pois, ctx.scale);
+        Self { ctx, towns }
+    }
+
+    /// Rues et bâtiments des villes.
+    pub fn towns(&self) -> &crate::town::Towns {
+        &self.towns
     }
 
     /// Échelle du monde (1 = carte 1/10, 10 = échelle réelle).
@@ -604,11 +626,32 @@ impl Island {
     /// épaissies à la taille de la maille (cf. `Ctx::sample_lod`) pour
     /// rester des lignes continues vues de loin.
     pub fn ground_lod(&self, x: f32, y: f32, spacing: f32) -> Ground {
+        let mut g = self.natural(x, y, spacing);
+        if self.ctx.scale > 1.0 && g.z > self.ctx.sea + 0.6 && self.towns.density(x, y) > 0.0 {
+            g.z = self.towns.level(x, y, g.z, &|x, y| self.natural(x, y, 0.0), self.ctx.sea);
+        }
+        g
+    }
+
+    /// Le bâtiment de la parcelle `(i, j)`, s'il y en a un.
+    pub fn lot(&self, i: i32, j: i32) -> Option<crate::town::Lot> {
+        self.towns.lot(i, j, &|x, y| self.natural(x, y, 0.0), self.ctx.sea)
+    }
+
+    /// Sol d'avant les terrassements des villes.
+    pub(crate) fn natural(&self, x: f32, y: f32, spacing: f32) -> Ground {
         let s = self.ctx.scale;
         // En dessous de 24u la maille dessine le tracé exact.
         let widen = if spacing > 24.0 { spacing * 0.75 / s } else { 0.0 };
-        let (z, splat, feature, drawn) = self.ctx.sample_lod(x / s, y / s, widen);
+        let (z, splat, mut feature, mut drawn) = self.ctx.sample_lod(x / s, y / s, widen);
         let alt = z - self.ctx.sea;
+        // Rues des villes, par-dessus les routes de l'île.
+        let town = if s > 1.0 && alt > 0.3 { self.towns.density(x, y) } else { 0.0 };
+        if town > 0.0 {
+            let lay = |f: i8, w: f32| if w > 0.05 { f.max((w * 127.0) as i8) } else { f };
+            feature = lay(feature, self.towns.street(x, y, 0.0));
+            drawn = lay(drawn, self.towns.street(x, y, if widen > 0.0 { spacing } else { 0.0 }));
+        }
         // La mer garde ses profondeurs (lagon à gué, tombant à -150) ;
         // seule la terre est mise à l'échelle.
         if s <= 1.0 || alt <= 0.0 {
@@ -620,7 +663,7 @@ impl Island {
         // et les villes.
         let w = |c: usize| splat[c] as f32 / 255.0;
         let road = feature.max(0) as f32 / 127.0;
-        let amp = smoothstep(0.3, 3.0, alt) * (1.0 - 0.8 * w(3)) * (1.0 - road) * (1.0 - 0.7 * w(1));
+        let amp = smoothstep(0.3, 3.0, alt) * (1.0 - 0.8 * w(3)) * (1.0 - road) * (1.0 - 0.7 * w(1)) * (1.0 - 0.85 * town);
         let bumps = (fbm(x * 0.0030, y * 0.0030, 301, 4) - 0.5) * 44.0;
         let outcrops = ridged(x * 0.0045, y * 0.0045, 307, 3) * 34.0 * w(0);
         let z_real = self.ctx.sea + alt * s + amp * (bumps + outcrops);
@@ -714,6 +757,40 @@ mod tests {
         for j in 0..h {
             assert!(t.sample_z(0, j) < t.meta.water_level);
             assert!(t.sample_z(w - 1, j) < t.meta.water_level);
+        }
+    }
+
+    /// Chaque agglomération est bâtie, à sec, hors des rues, et le sol
+    /// fini passe au-dessus du terrain.
+    #[test]
+    fn towns_are_built_on_sound_ground() {
+        let t = small_island();
+        let island = t.source.as_ref().unwrap();
+        let mut per_kind = std::collections::BTreeMap::new();
+        let mut lots = Vec::new();
+        for (i, j) in island.towns().lots() {
+            if let Some(l) = island.lot(i, j) {
+                *per_kind.entry(format!("{:?}", l.build)).or_insert(0usize) += 1;
+                lots.push(l);
+            }
+        }
+        println!("{} bâtiments : {per_kind:?}", lots.len());
+        assert!(lots.len() > 800, "seulement {} bâtiments", lots.len());
+        assert_eq!(per_kind.len(), crate::town::Build::ALL.len(), "type absent : {per_kind:?}");
+        for l in lots.iter().step_by(7) {
+            // Plat et affleurant d'un bout à l'autre de l'emprise.
+            let [hx, hy] = l.build.half();
+            for (a, b) in [(0.0, 0.0), (0.99, 0.99), (-0.99, 0.99), (0.99, -0.99)] {
+                let (u, v) = (a * hx, b * hy);
+                let z = island.height(l.x + u * l.rot[0] - v * l.rot[1], l.y + u * l.rot[1] + v * l.rot[0]);
+                assert!(z > t.meta.water_level && (l.z - z - 2.0).abs() < 0.1, "{:?} : sol à {z}, bâti à {}", l.build, l.z);
+            }
+            assert!(t.building_over(l.x, l.y, 0.0).is_some_and(|o| (o.x, o.y) == (l.x, l.y)));
+        }
+        for p in t.pois().iter().filter(|p| matches!(p.kind, PoiKind::City | PoiKind::Town)) {
+            let n = lots.iter().filter(|l| (l.x - p.x).hypot(l.y - p.y) < p.radius).count();
+            println!("{} : {n}", p.name);
+            assert!(n >= 4, "{} : {n} bâtiments", p.name);
         }
     }
 

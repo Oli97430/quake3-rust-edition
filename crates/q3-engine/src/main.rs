@@ -12,6 +12,9 @@ mod app;
 mod editor;
 #[allow(dead_code)]
 mod feedback;
+mod buildings;
+mod garage;
+mod hud;
 mod hud_helpers;
 mod logo;
 #[allow(dead_code)]
@@ -20,7 +23,9 @@ mod menu;
 #[allow(dead_code)]
 mod net;
 mod scenery;
+mod sculpt;
 mod solids;
+mod triggers;
 mod vr;
 
 use anyhow::{Context, Result};

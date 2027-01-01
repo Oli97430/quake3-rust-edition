@@ -174,6 +174,37 @@ fn noise_mips() -> Vec<Vec<u8>> {
     mips
 }
 
+/// Texture de bruit raccordable et son échantillonneur (décor, personnages).
+pub(crate) fn noise_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView, wgpu::Sampler) {
+    let mips = noise_mips();
+    let noise = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("scenery-noise"),
+            size: wgpu::Extent3d { width: NOISE_SIZE, height: NOISE_SIZE, depth_or_array_layers: 1 },
+            mip_level_count: mips.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::MipMajor,
+        &mips.concat(),
+    );
+    let noise_view = noise.create_view(&wgpu::TextureViewDescriptor::default());
+    let noise_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("scenery-noise-sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    (noise_view, noise_sampler)
+}
+
 /// Niveaux de rendu d'un lot (cf. `scenery.wgsl`) : léger (herbe,
 /// fleurs), lointain (matières grossières, sans découpe) et complet.
 const LEVEL_PLAIN: u8 = 0;
@@ -305,32 +336,7 @@ impl SceneryGpu {
                 },
             ],
         });
-        let mips = noise_mips();
-        let noise = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("scenery-noise"),
-                size: wgpu::Extent3d { width: NOISE_SIZE, height: NOISE_SIZE, depth_or_array_layers: 1 },
-                mip_level_count: mips.len() as u32,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::MipMajor,
-            &mips.concat(),
-        );
-        let noise_view = noise.create_view(&wgpu::TextureViewDescriptor::default());
-        let noise_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("scenery-noise-sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        let (noise_view, noise_sampler) = noise_texture(device, queue);
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scenery-params-ubo"),
             contents: bytemuck::bytes_of(&params),
@@ -635,8 +641,9 @@ impl SceneryGpu {
                     bound = true;
                     pass.set_vertex_buffer(1, sector.instance_buffer.slice(..));
                 }
-                // La silhouette simplifiée suffit pour une ombre.
-                let mesh = kind.far.map_or(kind.near, |(far, _)| far);
+                // La silhouette simplifiée suffit pour une ombre, sauf pour
+                // un bâtiment : le soleil entre par ses portes et fenêtres.
+                let mesh = kind.far.filter(|_| kind.max_dist < 15_000.0).map_or(kind.near, |(far, _)| far);
                 pass.draw_indexed(
                     mesh.index_start..mesh.index_start + mesh.index_count,
                     mesh.base_vertex,

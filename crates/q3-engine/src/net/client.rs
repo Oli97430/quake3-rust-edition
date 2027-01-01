@@ -508,7 +508,14 @@ impl ClientState {
         }
     }
 
-    fn on_snapshot(&mut self, snap: Snapshot) {
+    fn on_snapshot(&mut self, mut snap: Snapshot) {
+        // Snapshot précédent pas encore lu (image longue à calculer) : ses
+        // évènements ponctuels n'arriveront pas deux fois, on les garde.
+        if let Some(unread) = self.latest_snapshot.take() {
+            let mut events = unread.events;
+            events.append(&mut snap.events);
+            snap.events = events;
+        }
         // Première snapshot : on enregistre notre slot pour le rendu.
         if self.my_slot.is_none() {
             self.my_slot = Some(snap.client_slot);

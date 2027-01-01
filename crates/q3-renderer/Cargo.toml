@@ -25,4 +25,3 @@ bytemuck = { workspace = true }
 hashbrown = { workspace = true }
 tracing = { workspace = true }
 parking_lot = { workspace = true }
-font8x8 = { workspace = true }

@@ -11,6 +11,8 @@ description = "Chargeur d'images pour Q3 (TGA, JPG, PNG) avec cache"
 q3-common = { workspace = true }
 q3-filesystem = { workspace = true }
 image = { workspace = true }
+flate2 = "1"
+glam = { workspace = true }
 parking_lot = { workspace = true }
 hashbrown = { workspace = true }
 tracing = { workspace = true }

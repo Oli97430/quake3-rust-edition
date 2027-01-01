@@ -86,7 +86,18 @@ impl BspMesh {
 
         let mut patch_count = 0usize;
 
-        for surf in bsp.surfaces.iter() {
+        // Surfaces du ciel et volumes invisibles (clip, caulk…) : q3map les
+        // marque dans la carte. Dessinées, elles bouchaient le ciel d'un
+        // aplat ou du damier rose des textures absentes.
+        const SURF_SKY: i32 = 0x4;
+        const SURF_NODRAW: i32 = 0x80;
+        let hidden = |num: i32| {
+            usize::try_from(num).ok().and_then(|i| bsp.shaders.get(i)).is_some_and(|s| {
+                s.surface_flags & (SURF_SKY | SURF_NODRAW) != 0
+                    || matches!(s.name(), "textures/common/clip" | "textures/common/caulk")
+            })
+        };
+        for surf in bsp.surfaces.iter().filter(|s| !hidden(s.shader_num)) {
             match surf.kind() {
                 SurfaceType::Planar | SurfaceType::TriangleSoup => {
                     let first_index = indexes.len() as u32;

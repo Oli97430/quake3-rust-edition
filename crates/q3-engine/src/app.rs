@@ -11,7 +11,9 @@ use q3_filesystem::Vfs;
 use q3_game::health::Health;
 use q3_game::movement::{MoveCmd, PhysicsParams, PlayerMove};
 use q3_game::{EntityKind, World};
-use q3_image::ImageCache;
+use q3_image::{Image, ImageCache};
+use q3_renderer::glyphs::Icon;
+use q3_renderer::text::Panel;
 use q3_math::{Aabb, Angles, Mat4, Vec3, Vec4};
 use q3_renderer::{material::load_shader_registry, md3::Md3Gpu, Renderer};
 use q3_sound::{Emitter3D, Listener, LoopHandle, Priority, SoundHandle, SoundSystem};
@@ -239,6 +241,8 @@ pub struct App {
     /// de lights KHR_lights_punctual extraites du mesh.  Vide pour
     /// les assets sans lights définies.
     prop_lights: hashbrown::HashMap<String, Vec<q3_model::glb::GlbLight>>,
+    /// Modèles décodés d'avance (cf. `read_glb`).
+    glb_ahead: hashbrown::HashMap<PathBuf, Result<q3_model::glb::GlbMesh, q3_model::glb::GlbError>>,
     /// **Editor mode** (v0.9.6) — permet de placer manuellement des
     /// props GLB sur la map courante.  `true` = HUD reticle visible,
     /// commandes `ed_*` actives.
@@ -440,6 +444,10 @@ pub struct App {
     /// kill-feed et au scoreboard pour afficher les noms réels au lieu
     /// de « slot N ».
     remote_names: HashMap<u8, String>,
+    /// Notre emplacement sur le serveur (dernier snapshot).
+    my_net_slot: Option<u8>,
+    /// Armes dont les munitions viennent d'augmenter (dernier snapshot).
+    net_ammo_gained: u32,
     /// Score par slot remote : `(frags, deaths, team)`. Mis à jour à
     /// chaque snapshot. Le scoreboard les lit pour afficher les vraies
     /// valeurs au lieu de stubs `(0, 0)`. La team sert au regroupement
@@ -724,6 +732,9 @@ pub struct App {
     /// Jump pads extraits de la map. Recomputés à chaque `load_map`,
     /// tick-testés après la physique joueur (cf. `tick_jump_pads`).
     jump_pads: Vec<JumpPad>,
+    /// Les mêmes déclencheurs, pour rejouer les commandes en réseau
+    /// exactement comme le serveur.
+    map_triggers: crate::triggers::MapTriggers,
     /// Téléporteurs de la map. Même cycle de vie que `jump_pads`.
     teleporters: Vec<Teleporter>,
     /// Zones `trigger_hurt` — dégâts continus au joueur au contact.
@@ -934,7 +945,7 @@ struct PickupGpu {
 }
 
 /// Qui a lancé un projectile — on évite de se toucher soi-même via l'owner.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProjectileOwner {
     Player,
     /// Index dans `App::bots` au moment du tir (peut être stale si un bot
@@ -3425,6 +3436,34 @@ fn build_map_list(vfs: &Vfs) -> Vec<String> {
     map_list
 }
 
+/// Noms complets des arènes (`q3dm1` → `Arena Gate`), lus dans les
+/// scripts du jeu (`scripts/arenas.txt` et `scripts/*.arena`).
+fn arena_titles(vfs: &Vfs) -> std::collections::HashMap<String, String> {
+    let mut titles = std::collections::HashMap::new();
+    let mut scripts = vfs.list_suffix(".arena");
+    scripts.push("scripts/arenas.txt".into());
+    for bytes in scripts.iter().filter_map(|p| vfs.read(p).ok()) {
+        let text = String::from_utf8_lossy(&bytes);
+        let mut map = None;
+        for line in text.lines() {
+            let line = line.trim();
+            let key = line.split(|c: char| c.is_whitespace() || c == '"').next().unwrap_or("").to_ascii_lowercase();
+            let value = line.split('"').nth(1).map(str::to_string);
+            match (key.as_str(), value) {
+                ("map", Some(name)) => map = Some(name.to_ascii_lowercase()),
+                ("longname", Some(title)) => {
+                    if let Some(map) = map.take() {
+                        titles.insert(map, title);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    titles.insert("br_reunion".into(), "Reunion Island".into());
+    titles
+}
+
 impl App {
     /// Sonde le job de téléchargement de map courant et pousse un texte
     /// de statut lisible dans le menu.  Sur `Done` (consommé une seule
@@ -3485,6 +3524,7 @@ impl App {
                 self.vfs = Arc::new(v);
                 let list = build_map_list(&self.vfs);
                 self.menu.set_map_list(list);
+                self.menu.titles = arena_titles(&self.vfs);
                 true
             }
             Err(e) => {
@@ -3989,6 +4029,7 @@ impl App {
         // marqueur `[OK]` pour les maps déjà installées.
         let map_dl = crate::map_dl::MapDownloader::new(base_dir.join("baseq3"));
         menu.set_mapdl_catalog(map_dl.menu_labels());
+        menu.titles = arena_titles(&vfs);
         if requested_map.is_none() {
             menu.open_root();
         }
@@ -4033,6 +4074,7 @@ impl App {
             armor_shard_scale: None,
             lightning_beam_scale: None,
             prop_lights: hashbrown::HashMap::new(),
+            glb_ahead: hashbrown::HashMap::new(),
             editor_enabled: false,
             editor_selected: None,
             editor_prop_scales: hashbrown::HashMap::new(),
@@ -4117,6 +4159,8 @@ impl App {
             remote_interp: HashMap::new(),
             remote_projectiles: HashMap::new(),
             remote_names: HashMap::new(),
+            my_net_slot: None,
+            net_ammo_gained: 0,
             remote_scores: HashMap::new(),
             remote_unavailable_pickups: std::collections::HashSet::new(),
             is_spectator: false,
@@ -4192,6 +4236,7 @@ impl App {
             last_death_cause: None,
             regen_accum: 0.0,
             jump_pads: Vec::new(),
+            map_triggers: Default::default(),
             teleporters: Vec::new(),
             hurt_zones: Vec::new(),
             ambient_speakers: Vec::new(),
@@ -4792,111 +4837,30 @@ impl App {
         // remis à zéro en tête de `load_map` par `reset_map_state()`.
         // Les jump pads / téléporteurs / hurt zones sont reconstruits
         // ci-dessous depuis les entités BSP.
-        let gravity = self.params.gravity.max(1.0);
+        let triggers = crate::triggers::MapTriggers::from_world(&world, self.params.gravity);
+        self.jump_pads.extend(triggers.pushes.iter().map(|p| JumpPad {
+            bounds: p.bounds,
+            center: p.center,
+            launch_velocity: p.velocity,
+            target: p.target,
+        }));
+        self.teleporters.extend(triggers.teleports.iter().map(|t| Teleporter {
+            bounds: t.bounds,
+            src_center: t.center,
+            dst_origin: t.to,
+            dst_angles: t.angles,
+        }));
+        self.hurt_zones.extend(triggers.hurts.iter().map(|h| HurtZone {
+            bounds: h.bounds,
+            damage: h.damage,
+            interval: h.interval,
+            next_at: 0.0,
+            no_protection: h.no_protection,
+            label: world_kill_label(h.cause),
+        }));
+        self.map_triggers = triggers;
         for ent in &world.entities {
             match ent.kind {
-                EntityKind::TriggerPush => {
-                    let Some(target_name) = ent.target.as_deref() else {
-                        warn!("trigger_push #{:?} sans `target` — ignoré", ent.id);
-                        continue;
-                    };
-                    let Some(dst) = world.find_by_targetname(target_name).next() else {
-                        warn!(
-                            "trigger_push #{:?}: cible '{}' introuvable",
-                            ent.id, target_name
-                        );
-                        continue;
-                    };
-                    let bounds = ent.bounds;
-                    let origin = (bounds.mins + bounds.maxs) * 0.5;
-                    // AimAtTarget de g_trigger.c :
-                    //   height = dest.z - origin.z
-                    //   time   = sqrt(height / (0.5 * gravity))
-                    //   horiz  = (dest - origin).xy, puis scale pour qu'on
-                    //            atterrisse sur la cible au moment `time`.
-                    //   result.z = time * gravity (valeur absolue du "up kick")
-                    let height = dst.origin.z - origin.z;
-                    if height <= 0.0 {
-                        warn!(
-                            "trigger_push #{:?}: cible non au-dessus (h={:.1}), ignoré",
-                            ent.id, height
-                        );
-                        continue;
-                    }
-                    let time = (height / (0.5 * gravity)).sqrt();
-                    if !time.is_finite() || time <= 0.0 {
-                        continue;
-                    }
-                    let mut dir = dst.origin - origin;
-                    dir.z = 0.0;
-                    let dist = dir.length();
-                    let mut v = if dist > 1e-3 {
-                        (dir / dist) * (dist / time)
-                    } else {
-                        Vec3::ZERO
-                    };
-                    v.z = time * gravity;
-                    self.jump_pads.push(JumpPad {
-                        bounds,
-                        center: origin,
-                        launch_velocity: v,
-                        target: dst.origin,
-                    });
-                }
-                EntityKind::TriggerHurt => {
-                    let bounds = ent.bounds;
-                    let damage = extra_i32(ent, "dmg").unwrap_or(5).max(1);
-                    let spawnflags = extra_i32(ent, "spawnflags").unwrap_or(0);
-                    // Spawnflags Q3 — cf. g_trigger.c :
-                    //   bit 0 = START_OFF, bit 1 = SILENT,
-                    //   bit 2 = NO_PROTECTION, bit 4 = SLOW.
-                    // START_OFF n'est pas supporté (on n'a pas de targetname
-                    // dispatcher — tout part enabled). C'est OK pour q3dm*.
-                    let slow = (spawnflags & 16) != 0;
-                    let no_protection = (spawnflags & 4) != 0;
-                    let interval = if slow { 1.0 } else { 0.1 };
-                    // Label kill-feed : on devine lave / void / standard
-                    // depuis la hauteur de la zone (les void drops sont
-                    // typiquement de très larges zones tout en bas de map).
-                    // Approximation, mais plus parlant qu'un tag "HURT"
-                    // générique. Damage ≥ 100 = instant kill (void typique).
-                    let label: &'static str = if damage >= 100 {
-                        "VOID"
-                    } else if no_protection {
-                        "LAVA"
-                    } else {
-                        "HURT"
-                    };
-                    self.hurt_zones.push(HurtZone {
-                        bounds,
-                        damage,
-                        interval,
-                        next_at: 0.0,
-                        no_protection,
-                        label,
-                    });
-                }
-                EntityKind::TriggerTeleport => {
-                    let Some(target_name) = ent.target.as_deref() else {
-                        warn!("trigger_teleport #{:?} sans `target` — ignoré", ent.id);
-                        continue;
-                    };
-                    let Some(dst) = world.find_by_targetname(target_name).next() else {
-                        warn!(
-                            "trigger_teleport #{:?}: cible '{}' introuvable",
-                            ent.id, target_name
-                        );
-                        continue;
-                    };
-                    let bounds = ent.bounds;
-                    let src_center = (bounds.mins + bounds.maxs) * 0.5;
-                    self.teleporters.push(Teleporter {
-                        bounds,
-                        src_center,
-                        dst_origin: dst.origin,
-                        dst_angles: dst.angles,
-                    });
-                }
                 // `func_plat` (ascenseurs) : non implémenté — requiert un
                 // système de *brush mover* dynamique dans `q3-collision`
                 // (pour qu'un joueur puisse monter dessus pendant que le
@@ -5251,6 +5215,9 @@ impl App {
         // le mode terrain et choisit un POI tier ≥ 2 pour le spawn.
         // Gated par cvar `br_bots` (défaut 0 = carte vide pour
         // exploration / tests visuels).
+        if std::env::var_os("Q3_LINEUP").is_some() {
+            self.ensure_player_rig_loaded();
+        }
         let br_bots_enabled = self.br_bots_enabled();
         if br_bots_enabled && self.pending_local_bots > 0 {
             let n = self.pending_local_bots;
@@ -5282,7 +5249,7 @@ impl App {
             for (k, (x, y)) in spots.into_iter().enumerate() {
                 if let Some(p) = safe_spot_near(&terrain, x, y) {
                     let at = Vec3::new(p.x, p.y, terrain.height_at(p.x, p.y));
-                    self.vehicles.push(crate::vehicle::Vehicle::new(at, k as f32 * 1.3));
+                    self.vehicles.push(crate::vehicle::Vehicle::land(k, at, k as f32 * 1.3));
                 }
             }
             // **Bateaux** : au large de chaque lieu côtier, pour faire le
@@ -5303,6 +5270,24 @@ impl App {
                 "BR: {buggies} buggys et {} bateaux posés sur l'île",
                 self.vehicles.len() - buggies
             );
+        }
+        // DEBUG : Q3_GARAGE=1 aligne un véhicule de chaque genre devant le joueur.
+        if std::env::var_os("Q3_GARAGE").is_some() {
+            if let Some(terrain) = self.terrain.as_ref() {
+                let (o, yaw) = (self.player.origin, self.player.view_angles.yaw.to_radians());
+                let (f, s) = (Vec3::new(yaw.cos(), yaw.sin(), 0.0), Vec3::new(-yaw.sin(), yaw.cos(), 0.0));
+                let turn = std::env::var("Q3_GARAGE").ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(145.0);
+                for k in 0..3 {
+                    let p = o + f * 250.0 + s * (190.0 - 190.0 * k as f32);
+                    let p = Vec3::new(p.x, p.y, terrain.height_at(p.x, p.y));
+                    let face = yaw + turn.to_radians();
+                    self.vehicles.push(if k == 2 {
+                        crate::vehicle::Vehicle::boat(p + Vec3::Z * 12.0, face)
+                    } else {
+                        crate::vehicle::Vehicle::land(k, p, face)
+                    });
+                }
+            }
         }
         self.match_vehicles_from = self.vehicles.len();
         // **Serveur réseau** : il sert cette carte terrain. Les joueurs
@@ -5601,12 +5586,12 @@ impl App {
         self.vehicles.truncate(self.match_vehicles_from);
         // (Épaves et buggys déplacés du match précédent : remis à neuf.)
         for v in &mut self.vehicles {
-            v.health = crate::vehicle::FULL_HEALTH;
+            v.health = v.kind.full_health();
         }
         for (i, c) in camps.iter().enumerate().filter(|(i, _)| i % 3 == 0) {
             let (x, y) = (c.x + 170.0, c.y);
             self.vehicles
-                .push(crate::vehicle::Vehicle::new(Vec3::new(x, y, terrain.height_at(x, y)), i as f32));
+                .push(crate::vehicle::Vehicle::land(i / 3, Vec3::new(x, y, terrain.height_at(x, y)), i as f32));
         }
         info!(
             "br: match à {place} — centre ({:.0}, {:.0}), rayon {radius:.0}, {} bots, {} caisses de butin",
@@ -5623,16 +5608,13 @@ impl App {
                 .iter()
                 .enumerate()
                 .map(|(idx, c)| {
-                    let n = c.items.len().max(1) as f32;
+                    let n = c.items.len();
                     let items: Vec<(Vec3, crate::net::server::BrGrant)> = c
                         .items
                         .iter()
                         .enumerate()
                         .map(|(k, (_, kind))| {
-                            // (Même disposition que `open_zone_crate`.)
-                            let a = k as f32 * std::f32::consts::TAU / n + idx as f32;
-                            let (x, y) = (c.pos.x + a.cos() * 95.0, c.pos.y + a.sin() * 95.0);
-                            (Vec3::new(x, y, terrain.height_at(x, y) + 30.0), br_grant_of(kind))
+                            (loot_spot(&terrain, c.pos, c.indoor, idx, k, n), br_grant_of(kind))
                         })
                         .collect();
                     crate::net::server::BrCrate { pos: c.pos, taken: vec![false; items.len()], items, opened: false }
@@ -5760,8 +5742,10 @@ impl App {
                 items,
                 opened: false,
                 supply: false,
+                indoor: false,
             });
         }
+        crates.extend(town_crates(terrain, center, radius, seed));
         (camps, crates)
     }
 
@@ -5773,13 +5757,12 @@ impl App {
             return;
         }
         c.opened = true;
-        let (pos, items) = (c.pos, std::mem::take(&mut c.items));
+        let (pos, indoor, items) = (c.pos, c.indoor, std::mem::take(&mut c.items));
         let networked = self.zone_match.as_ref().is_some_and(|z| z.networked);
-        let n = items.len().max(1) as f32;
+        let n = items.len();
         let mut missing = 0usize;
         for (k, (path, kind)) in items.into_iter().enumerate() {
-            let a = k as f32 * std::f32::consts::TAU / n + idx as f32;
-            let (x, y) = (pos.x + a.cos() * 95.0, pos.y + a.sin() * 95.0);
+            let origin = loot_spot(&terrain, pos, indoor, idx, k, n);
             let mesh = match self.renderer.as_mut().map(|r| r.load_md3(&self.vfs, path)) {
                 Some(Ok(m)) => m,
                 _ => {
@@ -5789,7 +5772,7 @@ impl App {
             };
             self.pickups.push(PickupGpu {
                 mesh,
-                origin: Vec3::new(x, y, terrain.height_at(x, y) + 30.0),
+                origin,
                 angles: q3_math::Angles::ZERO,
                 kind,
                 // Pas de réapparition : un objet ramassé est perdu.
@@ -5837,11 +5820,10 @@ impl App {
             for rel in paths {
                 let full = base.join(rel);
                 tried.push(full.display().to_string());
-                let bytes = match std::fs::read(&full) {
-                    Ok(b) => b,
-                    Err(_) => continue,
+                let Some(parsed) = self.read_glb(base, rel) else {
+                    continue;
                 };
-                match q3_model::glb::GlbMesh::from_glb_bytes(&bytes) {
+                match parsed {
                     Ok(mut mesh) => {
                         // Applique la pré-transform si demandée (ex.
                         // -90° Y pour le railgun baké).
@@ -5882,6 +5864,69 @@ impl App {
             name,
             tried.join("\n  ")
         );
+    }
+
+    /// DEBUG : Q3_STATE=<pause|death|win> amène cet état 6 s après le début
+    /// (captures des écrans qui demandent sinon de jouer une partie).
+    fn debug_state(&mut self) {
+        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let Ok(state) = std::env::var("Q3_STATE") else { return };
+        if self.time_sec < 6.0 || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        match state.as_str() {
+            "pause" => {
+                self.menu.set_in_game(true);
+                self.menu.open = true;
+                self.menu.open_root();
+            }
+            "death" => {
+                self.player_health.take_damage(9_999);
+                self.respawn_at = Some(self.time_sec + 3_600.0);
+            }
+            "win" => {
+                if self.zone_match.is_none() {
+                    self.match_winner = Some(KillActor::Player);
+                }
+                for b in &mut self.bots {
+                    b.health.take_damage(9_999);
+                }
+            }
+            other => warn!("Q3_STATE inconnu : {other}"),
+        }
+    }
+
+    /// Lit et décode `base/rel`. Les modèles d'objets se chargent à la suite
+    /// dans l'ordre de `PICKUP_MODELS` : au premier demandé, on décode les
+    /// suivants en parallèle, par paquets (mémoire bornée).
+    fn read_glb(
+        &mut self,
+        base: &std::path::Path,
+        rel: &str,
+    ) -> Option<Result<q3_model::glb::GlbMesh, q3_model::glb::GlbError>> {
+        fn decode(path: &std::path::Path) -> Option<Result<q3_model::glb::GlbMesh, q3_model::glb::GlbError>> {
+            std::fs::read(path).ok().map(|b| q3_model::glb::GlbMesh::from_glb_bytes(&b))
+        }
+        let full = base.join(rel);
+        if let Some(ready) = self.glb_ahead.remove(&full) {
+            return Some(ready);
+        }
+        let Some(at) = PICKUP_MODELS.iter().position(|m| *m == rel) else {
+            return decode(&full);
+        };
+        let batch = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+        let paths: Vec<PathBuf> =
+            PICKUP_MODELS[at..].iter().take(batch).map(|m| base.join(m)).collect();
+        let done: Vec<_> = std::thread::scope(|s| {
+            let jobs: Vec<_> = paths.iter().map(|p| s.spawn(move || decode(p))).collect();
+            jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
+        });
+        for (path, mesh) in paths.into_iter().zip(done) {
+            if let Some(mesh) = mesh {
+                self.glb_ahead.insert(path, mesh);
+            }
+        }
+        self.glb_ahead.remove(&full)
     }
 
     /// **Spawn des lights GLB** (v0.9.5++) — quand on a placé un
@@ -6866,9 +6911,9 @@ impl App {
 
         // Détermine le hit point.
         let hit_pos = if let Some(terrain) = self.terrain.as_ref() {
-            let tr = terrain.trace_ray(eye, end);
-            if tr.fraction < 1.0 {
-                Some(eye + (end - eye) * tr.fraction)
+            let (fraction, _) = ground_or_wall(terrain, &self.scenery_colliders, eye, end);
+            if fraction < 1.0 {
+                Some(eye + (end - eye) * fraction)
             } else { None }
         } else if let Some(world) = self.world.as_ref() {
             let tr = world.collision.trace_ray(eye, end, q3_collision::Contents::MASK_SHOT);
@@ -6927,9 +6972,9 @@ impl App {
         let end = eye + fwd * MAX_DIST;
 
         let hit_pos = if let Some(terrain) = self.terrain.as_ref() {
-            let tr = terrain.trace_ray(eye, end);
-            if tr.fraction < 1.0 {
-                eye + (end - eye) * tr.fraction
+            let (fraction, _) = ground_or_wall(terrain, &self.scenery_colliders, eye, end);
+            if fraction < 1.0 {
+                eye + (end - eye) * fraction
             } else { return; }
         } else if let Some(world) = self.world.as_ref() {
             let tr = world.collision.trace_ray(eye, end, q3_collision::Contents::MASK_SHOT);
@@ -6993,9 +7038,9 @@ impl App {
         const MAX_DIST: f32 = 8192.0;
         let q3_end = q3_origin + q3_dir * MAX_DIST;
         let hit_pos = if let Some(terrain) = self.terrain.as_ref() {
-            let tr = terrain.trace_ray(q3_origin, q3_end);
-            if tr.fraction < 1.0 {
-                q3_origin + (q3_end - q3_origin) * tr.fraction
+            let (fraction, _) = ground_or_wall(terrain, &self.scenery_colliders, q3_origin, q3_end);
+            if fraction < 1.0 {
+                q3_origin + (q3_end - q3_origin) * fraction
             } else { q3_end }
         } else if let Some(world) = self.world.as_ref() {
             let tr = world.collision.trace_ray(
@@ -7232,9 +7277,9 @@ impl App {
         let q3_end = q3_origin + q3_dir * MAX_DIST;
 
         let hit_pos = if let Some(terrain) = self.terrain.as_ref() {
-            let tr = terrain.trace_ray(q3_origin, q3_end);
-            if tr.fraction < 1.0 {
-                Some(q3_origin + (q3_end - q3_origin) * tr.fraction)
+            let (fraction, _) = ground_or_wall(terrain, &self.scenery_colliders, q3_origin, q3_end);
+            if fraction < 1.0 {
+                Some(q3_origin + (q3_end - q3_origin) * fraction)
             } else { None }
         } else if let Some(world) = self.world.as_ref() {
             let tr = world.collision.trace_ray(
@@ -9486,7 +9531,9 @@ impl App {
                 // Si on n'a pas encore le nom (table pas encore arrivée),
                 // on fallback sur "slot N" — visible mais pas parlant.
                 let resolve = |slot: u8| -> KillActor {
-                    if let Some(my) = self
+                    if self.my_net_slot == Some(slot) {
+                        KillActor::Player
+                    } else if let Some(my) = self
                         .net
                         .client_stage()
                         .and(self.remote_names.get(&slot).cloned())
@@ -9502,7 +9549,8 @@ impl App {
                         KillActor::Bot(format!("slot {slot}"))
                     }
                 };
-                let killer_actor = resolve(killer);
+                let by_world = weapon >= q3_net::world_kill::VOID;
+                let killer_actor = if by_world { KillActor::World } else { resolve(killer) };
                 let victim_actor = resolve(victim);
                 // Mappe le u8 weapon vers le WeaponId local. Inconnu → World.
                 let cause = match weapon {
@@ -9515,7 +9563,7 @@ impl App {
                     7 => KillCause::Weapon(WeaponId::Railgun),
                     8 => KillCause::Weapon(WeaponId::Plasmagun),
                     9 => KillCause::Weapon(WeaponId::Bfg),
-                    _ => KillCause::Environment("WORLD"),
+                    w => KillCause::Environment(world_kill_label(w)),
                 };
                 self.push_kill_cause(killer_actor, victim_actor, cause);
             }
@@ -9525,14 +9573,7 @@ impl App {
                 // intermission. 255 = égalité → `World` comme dans Q3.
                 let winner_actor = if winner == 255 {
                     KillActor::World
-                } else if Some(winner) == self.net.client_stage().and({
-                    self.remote_names
-                        .keys()
-                        .find(|&&k| k != winner)
-                        .copied()
-                        .or(None);
-                    None
-                }) {
+                } else if Some(winner) == self.my_net_slot {
                     KillActor::Player
                 } else {
                     let name = self
@@ -10099,6 +10140,18 @@ impl App {
         info!("respawn → {:?}", self.player.origin);
     }
 
+    /// Arène en réseau : l'arme ramassée est à nous, on la prend en main.
+    fn own_net_weapon(&mut self, weapon: WeaponId) {
+        let bit = 1u32 << weapon.slot();
+        if self.weapons_owned & bit != 0 {
+            return;
+        }
+        info!("net: arme ramassée : {}", weapon.name());
+        self.weapons_owned |= bit;
+        self.switch_to_weapon(weapon);
+        self.push_pickup_toast(format!("YOU GOT THE {}", weapon.name().to_uppercase()), [1.0, 0.85, 0.25, 1.0]);
+    }
+
     /// Vérifie la collision joueur ↔ pickups actifs. Applique l'effet +
     /// arme le timer de respawn + joue un sfx. Un pickup inactif (timer
     /// en cours) est réactivé quand `time_sec >= respawn_at`.
@@ -10166,8 +10219,26 @@ impl App {
                 replaced: bool,
             },
         }
-        let mut events: Vec<Event> = Vec::new();
         let px = self.player.origin;
+        // **Arène en réseau** : le serveur donne santé, armure, munitions et
+        // bonus. Il ne reste ici qu'à retenir l'arme qu'on vient de prendre.
+        if self.net.plays_client() && self.world.is_some() {
+            let owned = self.weapons_owned;
+            let found = self.pickups.iter().find_map(|p| {
+                let gap = p.origin - px;
+                let near = gap.truncate().length() <= PICKUP_RADIUS && gap.z.abs() <= PICKUP_VERT_REACH;
+                match p.kind {
+                    PickupKind::Weapon { weapon, .. }
+                        if near && p.respawn_at.is_none() && owned & (1u32 << weapon.slot()) == 0 => Some(weapon),
+                    _ => None,
+                }
+            });
+            if let Some(weapon) = found {
+                self.own_net_weapon(weapon);
+            }
+            return;
+        }
+        let mut events: Vec<Event> = Vec::new();
         for p in self.pickups.iter_mut() {
             if p.respawn_at.is_some() {
                 continue;
@@ -10400,6 +10471,34 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Applique les tirs entre bots : `(tireur, victime, dégâts, arme)`.
+    fn settle_bot_duels(&mut self, hits: Vec<(usize, usize, i32, WeaponId)>) {
+        let now = self.time_sec;
+        let in_br = self.zone_match.is_some();
+        for (attacker, victim, dmg, weapon) in hits {
+            let from = self.bots[attacker].body.origin;
+            let killer = self.bots[attacker].bot.name.clone();
+            let v = &mut self.bots[victim];
+            if v.health.is_dead() || v.invul_until > now {
+                continue;
+            }
+            v.health.take_damage(dmg);
+            v.last_damage_at = now;
+            if !v.health.is_dead() {
+                continue;
+            }
+            let dir = (v.body.origin - from).normalize_or_zero();
+            trigger_bot_death(v, now, dir, dmg);
+            // En arène, c'est la réapparition qui compte la mort.
+            v.deaths = v.deaths.saturating_add(u32::from(in_br));
+            let dead = v.bot.name.clone();
+            let a = &mut self.bots[attacker];
+            a.frags = a.frags.saturating_add(1);
+            info!("{killer} élimine {dead} ({weapon:?})");
+            self.push_kill(KillActor::Bot(killer), KillActor::Bot(dead), weapon);
         }
     }
 
@@ -12241,7 +12340,8 @@ impl App {
             return;
         }
         // Air épuisé — applique le dégât si l'heure est venue.
-        if self.player_invul_until > self.time_sec {
+        // (En réseau, la santé appartient au serveur.)
+        if self.player_invul_until > self.time_sec || self.net.plays_client() {
             return;
         }
         if self.time_sec < self.next_drown_at {
@@ -12276,7 +12376,9 @@ impl App {
     }
 
     fn tick_hurt_zones(&mut self) {
+        // (En réseau, c'est le serveur qui blesse et qui tue.)
         if self.hurt_zones.is_empty()
+            || self.net.plays_client()
             || self.player_health.is_dead()
             || self.match_winner.is_some()
         {
@@ -12409,7 +12511,7 @@ impl App {
         } else {
             50
         };
-        if damage == 0 {
+        if damage == 0 || self.net.plays_client() {
             return;
         }
         let taken = self.player_health.take_damage(damage);
@@ -12942,6 +13044,7 @@ impl App {
         // heightmap. Retourne `(fraction, plane_normal, contents)`.
         let world_ref = self.world.as_ref();
         let terrain_ref = self.terrain.clone();
+        let walls = &self.scenery_colliders;
         let trace_shot = |start: Vec3, end: Vec3, mask: Contents|
             -> (f32, Vec3, Contents)
         {
@@ -12949,8 +13052,8 @@ impl App {
                 let tr = w.collision.trace_ray(start, end, mask);
                 (tr.fraction, tr.plane_normal, tr.contents)
             } else if let Some(t) = terrain_ref.as_ref() {
-                let tr = t.trace_ray(start, end);
-                (tr.fraction, tr.plane_normal, Contents::SOLID)
+                let (fraction, normal) = ground_or_wall(t, walls, start, end);
+                (fraction, normal, Contents::SOLID)
             } else {
                 (1.0, Vec3::Z, Contents::empty())
             }
@@ -13505,6 +13608,7 @@ impl App {
         }
         let world_ref = self.world.as_ref();
         let terrain_ref = self.terrain.clone();
+        let walls = &self.scenery_colliders;
         // On collecte les explosions à appliquer hors-borrow.
         #[derive(Debug, Clone, Copy)]
         enum HitTarget {
@@ -13618,11 +13722,10 @@ impl App {
             let seg_len = seg.length();
             let dir = if seg_len > 0.0 { seg / seg_len } else { Vec3::Z };
             let mut best: Option<(f32, HitTarget)> = None;
-            // Candidats bots (cibles pour projectiles joueur). Les rockets
-            // bots n'endommagent pas d'autres bots (pas de FF côté IA).
-            if matches!(p.owner, ProjectileOwner::Player) {
+            // Candidats bots : tous, sauf le tireur.
+            {
                 for (i, d) in self.bots.iter().enumerate() {
-                    if d.health.is_dead() {
+                    if d.health.is_dead() || p.owner == ProjectileOwner::Bot(i) {
                         continue;
                     }
                     // Un bot invincible post-respawn n'est pas une cible
@@ -13674,8 +13777,7 @@ impl App {
                 let tr = w.collision.trace_ray(p.origin, next, Contents::MASK_SHOT);
                 (tr.fraction, tr.plane_normal)
             } else if let Some(t) = terrain_ref.as_ref() {
-                let tr = t.trace_ray(p.origin, next);
-                (tr.fraction, tr.plane_normal)
+                ground_or_wall(t, walls, p.origin, next)
             } else {
                 (1.0, Vec3::Z)
             };
@@ -13875,6 +13977,8 @@ impl App {
         // `self.bots.get_mut()` en cours. Même combine pour les chiffres
         // de dégât flottants.
         let mut pending_kills: Vec<(KillActor, KillActor, WeaponId)> = Vec::new();
+        // Bots tués par un autre bot : `(tireur, victime, arme)`.
+        let mut pending_bot_kills: Vec<(ProjectileOwner, String, WeaponId)> = Vec::new();
         let mut pending_damage_nums: Vec<(Vec3, i32, bool)> = Vec::new();
         // Gibs sur morts de bot (direct + splash). Flushés hors-borrow.
         let mut pending_gibs: Vec<Vec3> = Vec::new();
@@ -14036,11 +14140,14 @@ impl App {
                                     }
                                 }
                             }
-                            let to_player = !matches!(b.owner, ProjectileOwner::Player);
-                            pending_damage_nums.push((bot_pos, taken, to_player));
                             if matches!(b.owner, ProjectileOwner::Player) {
+                                pending_damage_nums.push((bot_pos, taken, false));
                                 player_connected = true;
                             }
+                        }
+                        if taken > 0 && dead && !matches!(b.owner, ProjectileOwner::Player) {
+                            pending_bot_kills.push((b.owner, name.clone(), b.weapon));
+                            pending_gibs.push(bd.body.origin + Vec3::Z * BOT_CENTER_HEIGHT);
                         }
                         if taken > 0 && dead && matches!(b.owner, ProjectileOwner::Player) {
                             self.frags = self.frags.saturating_add(1);
@@ -14135,17 +14242,17 @@ impl App {
                 }
                 None => {}
             }
-            // Splash radial — bots (sauf le bot directement touché si c'est
-            // lui qui a mangé le direct). Les rockets bots n'endommagent
-            // pas les autres bots (FF off).
+            // Splash radial — bots, sauf celui déjà touché en direct et le
+            // tireur lui-même (l'IA ne sait pas s'écarter de ses roquettes).
             let r2 = b.splash_radius * b.splash_radius;
             let spare_bot = match b.direct_target {
                 Some(HitTarget::Bot(i)) => Some(i),
                 _ => None,
             };
-            if matches!(b.owner, ProjectileOwner::Player) {
+            let by_player = matches!(b.owner, ProjectileOwner::Player);
+            {
                 for (i, bd) in self.bots.iter_mut().enumerate() {
-                    if bd.health.is_dead() {
+                    if bd.health.is_dead() || b.owner == ProjectileOwner::Bot(i) {
                         continue;
                     }
                     if Some(i) == spare_bot {
@@ -14213,10 +14320,16 @@ impl App {
                                 }
                             }
                         }
-                        pending_damage_nums.push((center, taken, false));
-                        player_connected = true;
+                        if by_player {
+                            pending_damage_nums.push((center, taken, false));
+                            player_connected = true;
+                        }
                     }
-                    if taken > 0 && dead {
+                    if taken > 0 && dead && !by_player {
+                        pending_bot_kills.push((b.owner, name.clone(), b.weapon));
+                        pending_gibs.push(center);
+                    }
+                    if taken > 0 && dead && by_player {
                         self.frags = self.frags.saturating_add(1);
                         pending_player_frags += 1;
                         player_killed = true;
@@ -14381,6 +14494,15 @@ impl App {
 
         // Flush des kills vers le feed, maintenant que plus rien n'emprunte
         // `self.bots` mutablement.
+        for (owner, victim, weapon) in pending_bot_kills {
+            if let ProjectileOwner::Bot(i) = owner {
+                if let Some(a) = self.bots.get_mut(i) {
+                    a.frags = a.frags.saturating_add(1);
+                }
+            }
+            let killer = resolve_killer(&self.bots, owner);
+            self.push_kill(killer, KillActor::Bot(victim), weapon);
+        }
         for (killer, victim, weapon) in pending_kills {
             self.push_kill(killer, victim, weapon);
         }
@@ -15037,6 +15159,10 @@ impl ApplicationHandler for App {
                 Ok("play") => self.menu.page = crate::menu::MenuPage::Play,
                 _ => {}
             }
+            // DEBUG : Q3_MENU_ITEM=<n> sélectionne une ligne.
+            if let Some(n) = std::env::var("Q3_MENU_ITEM").ok().and_then(|s| s.parse().ok()) {
+                self.menu.selected = n;
+            }
             if std::env::var_os("Q3_TRAILER").is_some() {
                 self.start_trailer();
             }
@@ -15160,7 +15286,7 @@ impl ApplicationHandler for App {
                             (s.width as f32, s.height as f32)
                         })
                         .unwrap_or((self.init_width as f32, self.init_height as f32));
-                    self.menu.on_mouse_move(x, y, w, h);
+                    self.menu.on_mouse_move(x, y, w, h, &self.cvars);
                 }
                 // **Editor hover** (v0.10.2) — le panneau tracke la
                 // position curseur pour le feedback visuel (highlight
@@ -15176,6 +15302,9 @@ impl ApplicationHandler for App {
                         self.stop_trailer();
                     }
                     return;
+                }
+                if state == ElementState::Released {
+                    self.menu.on_mouse_release();
                 }
                 if self.menu.open {
                     if button == MouseButton::Left && state == ElementState::Pressed {
@@ -15448,6 +15577,17 @@ impl ApplicationHandler for App {
                             i.use_action = t % 1.0 < 0.3;
                             i.view_pitch = 30.0;
                             i.view_yaw = 0.0;
+                            // (Arène : court vers une arme ou un propulseur,
+                            // un autre toutes les 5 s, du plus proche au plus loin.)
+                            let o = self.player.origin;
+                            let mut goals: Vec<Vec3> = self.jump_pads.iter().map(|p| p.center).collect();
+                            goals.extend(self.pickups.iter().filter(|p| matches!(p.kind, PickupKind::Weapon { .. })).map(|p| p.origin));
+                            goals.retain(|g| (g.z - o.z).abs() < 80.0);
+                            goals.sort_by(|a, b| (*a - o).length().total_cmp(&(*b - o).length()));
+                            if let Some(g) = goals.get((t / 5.0) as usize % goals.len().clamp(1, 3)) {
+                                i.view_yaw = (g.y - o.y).atan2(g.x - o.x).to_degrees();
+                                i.jump = false;
+                            }
                         }
                         i
                     });
@@ -15592,7 +15732,11 @@ impl ApplicationHandler for App {
                                         dash_pressed: false,
                                         delta_time: dt,
                                     };
+                                    let from = self.player.origin;
                                     self.player.tick_collide(mc, params, &world.collision);
+                                    if my_slot.health > 0 {
+                                        self.map_triggers.carry(&mut self.player, from);
+                                    }
                                 }
                             } else if let Some(terrain) = self.terrain.as_ref().filter(|_| !spec && !carried) {
                                 // Carte terrain : même rejeu, sur le relief.
@@ -15612,7 +15756,8 @@ impl ApplicationHandler for App {
                                         dash_pressed: false,
                                         delta_time: dt,
                                     };
-                                    self.player.tick_terrain(mc, params, terrain);
+                                    let solids = &self.scenery_colliders;
+                                    self.player.tick_terrain(mc, params, terrain, |feet| solids.support(feet));
                                     // (Mêmes obstacles que le serveur, sinon
                                     // le joueur tremble contre les troncs.)
                                     self.scenery_colliders
@@ -15633,8 +15778,14 @@ impl ApplicationHandler for App {
                             // négatifs à 0 (jamais censé arriver mais
                             // safety pour le HUD qui n'aime pas les
                             // valeurs négatives).
+                            self.net_ammo_gained = 0;
                             for (i, a) in my_slot.ammo.iter().enumerate() {
                                 if i < self.ammo.len() {
+                                    // (Au moins 5 : pas un tir prédit que
+                                    // le serveur n'a pas encore compté.)
+                                    if *a as i32 >= self.ammo[i] + 5 {
+                                        self.net_ammo_gained |= 1 << i;
+                                    }
                                     self.ammo[i] = (*a).max(0) as i32;
                                 }
                             }
@@ -15764,6 +15915,7 @@ impl ApplicationHandler for App {
                         // le miroir cohérent.
                         // === Match Battle Royale annoncé par le serveur ===
                         self.net_br_seen = Some((snap.br, snap.server_time));
+                        self.my_net_slot = Some(snap.client_slot);
                         if !snap.players_info.is_empty() {
                             self.remote_names.clear();
                             for pi in &snap.players_info {
@@ -15797,12 +15949,22 @@ impl ApplicationHandler for App {
                         // dit `unavailable` ⇒ nouvelle transition. Sur
                         // les snapshots suivants on laisse le countdown
                         // dérouler localement (`tick_pickups`).
+                        let mut taken: Option<WeaponId> = None;
                         for p in self.pickups.iter_mut() {
                             let unavail = self
                                 .remote_unavailable_pickups
                                 .contains(&p.entity_index);
                             match (unavail, p.respawn_at.is_some()) {
                                 (true, false) => {
+                                    // Arme prise par nous, mais retirée du
+                                    // sol avant qu'on l'ait touchée ici.
+                                    if let PickupKind::Weapon { weapon, .. } = p.kind {
+                                        if self.net_ammo_gained & (1 << weapon.slot()) != 0
+                                            && (p.origin - self.player.origin).length() < 200.0
+                                        {
+                                            taken = Some(weapon);
+                                        }
+                                    }
                                     p.respawn_at =
                                         Some(self.time_sec + p.respawn_cooldown);
                                 }
@@ -15815,6 +15977,10 @@ impl ApplicationHandler for App {
                                 }
                                 _ => {}
                             }
+                        }
+
+                        if let Some(weapon) = taken.filter(|_| self.world.is_some()) {
+                            self.own_net_weapon(weapon);
                         }
 
                         // === Évènements ponctuels (1-shot) ===
@@ -15988,6 +16154,7 @@ impl ApplicationHandler for App {
                             let floor = terrain
                                 .height_at(o.x, o.y)
                                 .max(terrain.meta.water_level - 30.0)
+                                .max(self.scenery_colliders.support(o - Vec3::Z * 24.0))
                                 + 24.0;
                             let controls = crate::skydive::Controls {
                                 forward: cmd.forward,
@@ -16058,7 +16225,7 @@ impl ApplicationHandler for App {
                                 v.step(drive, |x, y| terrain.height_at(x, y), terrain.meta.water_level, PHYSICS_STEP);
                                 // Troncs, rochers et abris.
                                 let solids = &self.scenery_colliders;
-                                v.collide(before, |hull, vel| solids.push_out(hull, vel), PHYSICS_STEP);
+                                v.collide(before, |hull, vel| solids.push_out_hull(hull, vel), PHYSICS_STEP);
                                 let (at, h, speed) = (v.pos, v.heading(), v.speed);
                                 self.player.origin = at + Vec3::Z * 40.0;
                                 self.player.velocity = h * speed;
@@ -16121,7 +16288,8 @@ impl ApplicationHandler for App {
                             // **BR mode** — pas de BSP, route vers la
                             // physics terrain heightmap (snap vertical
                             // + slope cap, pas de slide BSP).
-                            self.player.tick_terrain(cmd, physics, terrain);
+                            let solids = &self.scenery_colliders;
+                            self.player.tick_terrain(cmd, physics, terrain, |feet| solids.support(feet));
                             self.scenery_colliders.push_out(
                                 &mut self.player.origin,
                                 &mut self.player.velocity,
@@ -16307,7 +16475,7 @@ impl ApplicationHandler for App {
                         }
                     }
                     if let Some(pos) = touched_down {
-                        z.crates.push(ZoneCrate { pos, items: supply_crate_items(), opened: false, supply: true });
+                        z.crates.push(ZoneCrate { pos, items: supply_crate_items(), opened: false, supply: true, indoor: false });
                         z.note = Some(("SUPPLY CRATE HAS LANDED", self.time_sec + 6.0));
                         info!("br: caisse de ravitaillement posée en ({:.0}, {:.0})", pos.x, pos.y);
                     }
@@ -16319,6 +16487,7 @@ impl ApplicationHandler for App {
                         let floor = terrain
                             .height_at(o.x, o.y)
                             .max(terrain.meta.water_level - 30.0)
+                            .max(self.scenery_colliders.support(o - Vec3::Z * 24.0))
                             + 24.0;
                         // À bord : même horloge que l'avion.
                         if d.sky.aboard_clock().is_some() {
@@ -16449,6 +16618,7 @@ impl ApplicationHandler for App {
                     for (idx, trigger) in bot_out.chatter_events {
                         self.maybe_bot_chat(idx, trigger);
                     }
+                    self.settle_bot_duels(bot_out.bot_hits);
                     let dmg = bot_out.damage;
                     let mg_damager = bot_out.last_mg_damager;
                     let mg_damager_idx = bot_out.last_mg_damager_idx;
@@ -16529,7 +16699,7 @@ impl ApplicationHandler for App {
                     //   * dégât appliqué directement sur le joueur si
                     //     visible+LOS+cooldown OK
                     use q3_bot::LosWorld;
-                    let los = TerrainLos(terrain.as_ref());
+                    let los = TerrainLos(terrain.as_ref(), &self.scenery_colliders);
                     let mut bot_dmg_total: i32 = 0;
                     let mut last_bot_dmg_idx: Option<usize> = None;
                     let player_eye = self.player.origin + Vec3::Z * PLAYER_EYE_HEIGHT;
@@ -16555,11 +16725,18 @@ impl ApplicationHandler for App {
                     // (4ᵉ champ = à qui l'objet sert en match de zone : 0 à
                     // aucun bot, 1..=5 rang d'arme, 10 soin, 11 carburant,
                     // -1 caisse à ouvrir.)
+                    // Butin renversé dans les maisons : hors de leur portée.
+                    let inside: Vec<Vec3> = self
+                        .zone_match
+                        .iter()
+                        .flat_map(|z| z.crates.iter().filter(|c| c.indoor && c.opened).map(|c| c.pos))
+                        .collect();
                     let mut pickups_priority: Vec<(Vec3, f32, bool, i8)> = self
                         .pickups
                         .iter()
                         .map(|p| {
                             let want = match p.kind {
+                                _ if inside.iter().any(|c| (*c - p.origin).length() < 75.0) => 0,
                                 PickupKind::Weapon { weapon, .. } => bot_weapon_profile(weapon).3 as i8,
                                 PickupKind::Health { .. } => 10,
                                 PickupKind::Powerup { powerup: PowerupKind::Flight, .. } => 11,
@@ -16580,7 +16757,9 @@ impl ApplicationHandler for App {
                     let mut crate_spots: Vec<(Vec3, bool)> = self
                         .zone_match
                         .iter()
-                        .flat_map(|z| z.crates.iter().map(|c| (c.pos, c.opened)))
+                        // (Celles des maisons sont pour les joueurs : un bot ne
+                        // sait ni passer une porte ni monter un escalier.)
+                        .flat_map(|z| z.crates.iter().map(|c| (c.pos, c.opened || c.indoor)))
                         .collect();
                     pickups_priority
                         .extend(crate_spots.iter().filter(|c| !c.1).map(|c| (c.0, 9.0, true, -1)));
@@ -16686,7 +16865,7 @@ impl ApplicationHandler for App {
                                 let sea_ahead = terrain.height_at(ahead.x, ahead.y) <= sea;
                                 let free = |i: usize, vs: &[crate::vehicle::Vehicle]| {
                                     vs.get(i).is_some_and(|v| {
-                                        !v.wrecked() && (v.kind == crate::vehicle::Kind::Buggy || sea_ahead)
+                                        !v.wrecked() && (v.kind != crate::vehicle::Kind::Boat || sea_ahead)
                                     })
                                 };
                                 if let Some(vi) = bd.riding {
@@ -16728,7 +16907,7 @@ impl ApplicationHandler for App {
                                         v.step(drive, |x, y| terrain.height_at(x, y), terrain.meta.water_level, dt);
                                         let mut hull = v.pos + Vec3::Z * 24.0;
                                         let mut vel = v.heading() * v.speed;
-                                        self.scenery_colliders.push_out(&mut hull, &mut vel);
+                                        self.scenery_colliders.push_out_hull(&mut hull, &mut vel);
                                         if (hull - v.pos).truncate().length() > 0.5 {
                                             v.pos.x = hull.x;
                                             v.pos.y = hull.y;
@@ -16747,7 +16926,7 @@ impl ApplicationHandler for App {
                                         bd.squad != 0
                                             && veh_squad[i] == bd.squad
                                             && !veh_seat[i]
-                                            && self.vehicles[i].kind == crate::vehicle::Kind::Buggy
+                                            && self.vehicles[i].kind != crate::vehicle::Kind::Boat
                                             && (self.vehicles[i].pos - at).length() < 1200.0
                                     });
                                     if let Some(vi) = lift {
@@ -16769,7 +16948,7 @@ impl ApplicationHandler for App {
                                         bd.riding = Some(vi);
                                         bd.ride_since = now;
                                         let boat = self.vehicles[vi].kind == crate::vehicle::Kind::Boat;
-                                        debug!("BR: {} prend un {}", bd.bot.name, if boat { "bateau" } else { "buggy" });
+                                        debug!("BR: {} prend un {}", bd.bot.name, if boat { "bateau" } else { "véhicule" });
                                     } else if to.length() > rr + 2500.0
                                         && bd.bot.target_enemy.is_none()
                                         && (at - player_at).length_squared() > 9000.0 * 9000.0
@@ -16857,7 +17036,11 @@ impl ApplicationHandler for App {
                             let home = bot_goal
                                 .filter(|(c, r)| (bd.body.origin - *c).truncate().length() > r * 0.8)
                                 .map(|(c, _)| c);
-                            if let Some(p) = pick_wander_point(terrain, bd.body.origin, seed, home) {
+                            // (Un cap : chemin qui contourne les maisons.)
+                            let way = home.and_then(|goal| route_toward(terrain, bd.body.origin, goal));
+                            if let Some(way) = way {
+                                bd.bot.waypoints.extend(way);
+                            } else if let Some(p) = pick_wander_point(terrain, bd.body.origin, seed, home) {
                                 bd.bot.waypoints.push(p);
                             }
                         }
@@ -16902,7 +17085,24 @@ impl ApplicationHandler for App {
                                     .map(|w| (*w - pos).length() < 64.0)
                                     .unwrap_or(false);
                                 if !already {
-                                    bd.bot.waypoints.insert(0, pos);
+                                    // Une maison sur le chemin : on la contourne.
+                                    let (a, d) = (bp.truncate(), (pos - bp).truncate());
+                                    let steps = (d.length() / 60.0) as u32;
+                                    let blocked = (1..steps).any(|k| {
+                                        let p = a + d * (k as f32 / steps as f32);
+                                        terrain.building_over(p.x, p.y, 20.0).is_some()
+                                    });
+                                    match if blocked { route_toward(terrain, bp, pos) } else { None } {
+                                        Some(way) => {
+                                            bd.bot.waypoints.clear();
+                                            bd.bot.waypoints.extend(way);
+                                            bd.bot.waypoints.push(pos);
+                                            // (Le temps d'y aller.)
+                                            bd.br_item_rest_until = now + 5.0;
+                                        }
+                                        None if blocked => bd.br_item_rest_until = now + 6.0,
+                                        None => bd.bot.waypoints.insert(0, pos),
+                                    }
                                 }
                             }
                         }
@@ -17039,7 +17239,8 @@ impl ApplicationHandler for App {
                         } else {
                             bd.jet_until = bd.jet_until.min(now);
                         }
-                        bd.body.tick_terrain(cmd, self.params, terrain);
+                        let solids = &self.scenery_colliders;
+                        bd.body.tick_terrain(cmd, self.params, terrain, |feet| solids.support(feet));
                         self.scenery_colliders
                             .push_out(&mut bd.body.origin, &mut bd.body.velocity);
 
@@ -17198,33 +17399,7 @@ impl ApplicationHandler for App {
                         }
                     }
                     // Tirs entre bots, appliqués une fois la boucle finie.
-                    let mut duels: Vec<(String, String, WeaponId)> = Vec::new();
-                    for (attacker, victim, dmg, weapon) in bot_hits {
-                        let from = self.bots[attacker].body.origin;
-                        let killer = self.bots[attacker].bot.name.clone();
-                        let v = &mut self.bots[victim];
-                        if v.health.is_dead() || v.invul_until > now {
-                            continue;
-                        }
-                        v.health.take_damage(dmg);
-                        v.last_damage_at = now;
-                        if v.health.is_dead() {
-                            let dir = (v.body.origin - from).normalize_or_zero();
-                            trigger_bot_death(v, now, dir, dmg);
-                            v.deaths = v.deaths.saturating_add(1);
-                            duels.push((killer, v.bot.name.clone(), weapon));
-                            let a = &mut self.bots[attacker];
-                            a.frags = a.frags.saturating_add(1);
-                        }
-                    }
-                    for (killer, victim, weapon) in duels {
-                        info!("BR: {killer} élimine {victim} ({weapon:?})");
-                        self.push_kill(
-                            KillActor::Bot(killer),
-                            KillActor::Bot(victim),
-                            weapon,
-                        );
-                    }
+                    self.settle_bot_duels(bot_hits);
                 }
                 } // fin du `if self.match_winner.is_none()`
 
@@ -17304,6 +17479,7 @@ impl ApplicationHandler for App {
                 // ce tick. Idempotent — une fois le winner défini, no-op.
                 self.check_match_end();
                 self.tick_heartbeat();
+                self.debug_state();
 
                 // Time-warnings : annonce aux seuils 60s / 30s / 10..1s.
                 self.tick_time_warnings();
@@ -17421,6 +17597,18 @@ impl ApplicationHandler for App {
                                 target_eye.y + t.sin() * 220.0,
                                 target_eye.z + 80.0,
                             );
+                            // Un mur entre les deux : la caméra s'arrête
+                            // devant, au lieu de regarder depuis l'intérieur.
+                            let free = if let Some(w) = self.world.as_ref() {
+                                let solid = q3_collision::Contents::MASK_SHOT;
+                                w.collision.trace_ray(target_eye, orbit, solid).fraction
+                            } else if let Some(t) = self.terrain.as_ref() {
+                                ground_or_wall(t, &self.scenery_colliders, target_eye, orbit).0
+                            } else {
+                                1.0
+                            };
+                            let reach = if free < 1.0 { (free - 0.06).max(0.05) } else { 1.0 };
+                            let orbit = target_eye + (orbit - target_eye) * reach;
                             // Angles pour regarder la cible.
                             let to = target_eye - orbit;
                             let yaw = to.y.atan2(to.x).to_degrees();
@@ -17538,6 +17726,11 @@ impl ApplicationHandler for App {
                         // ne pas finir dans un tronc ou dans le feuillage.
                         if driving && self.scenery_colliders.nearest_tall(cam, 170.0, cam.z - 150.0).is_some() {
                             cam = self.player.origin + Vec3::Z * 62.0 - back * 135.0;
+                        }
+                        // Un mur entre les deux : la caméra reste du bon côté.
+                        let head = self.player.origin + Vec3::Z * 40.0;
+                        if let Some((t, _)) = self.scenery_colliders.wall_hit(head, cam) {
+                            cam = head + (cam - head) * (t - 0.06).max(0.05);
                         }
                         r.camera_mut().position = cam;
                     }
@@ -18016,6 +18209,11 @@ impl ApplicationHandler for App {
                             self.lightgrid.as_ref(),
                             &self.viewmodels,
                         );
+                        // DEBUG : Q3_LINEUP="premier,nombre,distance" aligne
+                        // des personnages devant la caméra (captures).
+                        if let Ok(spec) = std::env::var("Q3_LINEUP") {
+                            queue_lineup(r, &self.bot_rigs, &spec, terrain_ref, self.time_sec, &self.viewmodels);
+                        }
                         // Les joueurs distants gardent le 1er rig (leur
                         // model n'est pas encore négocié par le réseau).
                         queue_remote_players(
@@ -18235,8 +18433,8 @@ impl ApplicationHandler for App {
                     // s'éteint au-dessus de 50 HP.
                     let hp = self.player_health.current.max(0);
                     if hp > 0 && hp < 50 && !self.player_health.is_dead() {
-                        let fw = r.width() as f32;
-                        let fh = r.height() as f32;
+                        let fw = r.hud_size().0;
+                        let fh = r.hud_size().1;
                         // Plus l'HP baisse, plus l'effet est intense.
                         // Map HP 50→0 sur intensity 0→1 quadratique.
                         let lethality = ((50 - hp) as f32 / 50.0).clamp(0.0, 1.0);
@@ -18262,8 +18460,8 @@ impl ApplicationHandler for App {
                     // en mode terrain BR. Bande haute avec phase /
                     // timer / rayon, et une teinte rouge en bordure
                     // d'écran si le joueur est hors-zone.
-                    let fw = r.width() as f32;
-                    let fh = r.height() as f32;
+                    let fw = r.hud_size().0;
+                    let fh = r.hud_size().1;
                     if let Some(ring) = self.br_ring.as_ref() {
                         let phase_label = match ring.phase_index() {
                             Some(i) => format!("PHASE {}", i + 1),
@@ -18271,231 +18469,32 @@ impl ApplicationHandler for App {
                         };
                         let timer = ring.time_to_next_phase();
                         let radius = ring.current_radius();
-                        let line = match self.zone_match.as_ref() {
-                            Some(z) => {
-                                // (Match réseau : les autres joueurs remplacent les bots.)
-                                let (others, others_alive) = if z.networked {
-                                    (self.remote_players.len(), self.remote_players.iter().filter(|p| !p.is_dead).count())
-                                } else {
-                                    (z.players.saturating_sub(1), self.bots.iter().filter(|b| !b.health.is_dead()).count())
-                                };
-                                let alive = others_alive + usize::from(!self.player_health.is_dead());
-                                format!(
-                                    "{}    ALIVE {}/{}    KILLS {}    {}    next {:02}:{:02}",
-                                    hud_ascii(&z.place),
-                                    alive,
-                                    others + 1,
-                                    self.frags,
-                                    phase_label,
-                                    (timer as i32) / 60,
-                                    (timer as i32) % 60,
-                                )
-                            }
-                            None => format!(
-                                "{}    next {:02}:{:02}    radius {:.0}u",
-                                phase_label,
-                                (timer as i32) / 60,
-                                (timer as i32) % 60,
-                                radius
-                            ),
-                        };
-                        let scale = 2.0_f32;
-                        let line_px = scale * 8.0 * line.len() as f32;
-                        let lx = (fw - line_px) * 0.5;
-                        // Décalé sous le compass (y=2..24) → margin
-                        // de 8px pour aérer la composition.
-                        let ly = 36.0_f32;
-                        // Pilule de fond — pulse rouge si shrink imminent
-                        // (< 10 s restantes pour la phase courante).
                         let imminent = timer < 10.0 && ring.phase_index().is_some();
-                        let bg_color = if imminent {
-                            let pulse = 0.5 + 0.5 * (now * 8.0).sin();
-                            [0.18 + 0.10 * pulse, 0.04, 0.05, 0.85]
-                        } else {
-                            [0.05, 0.07, 0.10, 0.70]
+                        let clock = {
+                            let beat = if imminent { 0.6 + 0.4 * (now * 8.0).sin() } else { 1.0 };
+                            hud::fade(if imminent { hud::RED } else { hud::TEXT }, beat)
                         };
-                        let pad = 14.0_f32;
-                        r.push_rect(
-                            lx - pad,
-                            ly - 6.0,
-                            line_px + pad * 2.0,
-                            scale * 8.0 + 12.0,
-                            bg_color,
-                        );
-                        let bar_color = if imminent {
-                            [1.0, 0.20, 0.10, 0.95]
-                        } else {
-                            [1.0, 0.45, 0.10, 0.85]
-                        };
-                        r.push_rect(
-                            lx - pad,
-                            ly - 6.0,
-                            line_px + pad * 2.0,
-                            2.0,
-                            bar_color,
-                        );
-                        let text_color = if imminent {
-                            let pulse = 0.5 + 0.5 * (now * 8.0).sin();
-                            [1.0, 0.45 + 0.30 * pulse, 0.30, 1.0]
-                        } else {
-                            [1.0, 0.78, 0.40, 1.0]
-                        };
-                        r.push_text(lx + 1.0, ly + 1.0, scale, [0.0, 0.0, 0.0, 0.85], &line);
-                        r.push_text(lx, ly, scale, text_color, &line);
-
-                        // **Survivors counter** (v0.9.5++) — sous le bandeau
-                        // de phase. "ALIVE: N" en gros chiffres rouge profond
-                        // — style BR canonique (Apex/PUBG). Compte le joueur
-                        // s'il est vivant + bots non-dead.
-                        let alive_bots = self
-                            .bots
-                            .iter()
-                            .filter(|b| !b.health.is_dead())
-                            .count();
-                        let alive_total = alive_bots
-                            + if !self.player_health.is_dead() { 1 } else { 0 };
-
-                        // **Compass top edge** (v0.9.5++) — strip horizontal
-                        // 360° autour du yaw joueur, ticks tous les 30°,
-                        // labels cardinaux N/E/S/W aux 4 cardinaux, pip
-                        // jaune pour la direction du centre du ring.
-                        // Convention monde Q3 : yaw = 0 → +X (Est), +90 → +Y
-                        // (Nord), donc l'azimut "compass" = yaw - 90 pour
-                        // que N corresponde au yaw +90.
-                        let compass_w = 480.0_f32;
-                        let compass_h = 22.0_f32;
-                        let compass_x = (fw - compass_w) * 0.5;
-                        let compass_y = 2.0_f32;
-                        // Fond pilule semi-transparent.
-                        r.push_rect(
-                            compass_x,
-                            compass_y,
-                            compass_w,
-                            compass_h,
-                            [0.05, 0.07, 0.10, 0.55],
-                        );
-                        // Liseré bas orangé.
-                        r.push_rect(
-                            compass_x,
-                            compass_y + compass_h - 2.0,
-                            compass_w,
-                            2.0,
-                            [1.0, 0.55, 0.20, 0.85],
-                        );
-                        let yaw_deg = self.player.view_angles.yaw;
-                        // Mapping : on dessine 180° de FOV compass autour
-                        // du yaw courant ([yaw-90 .. yaw+90]).
-                        let compass_fov = 180.0_f32;
-                        let degrees_to_px =
-                            |angle: f32| -> Option<f32> {
-                                // Différence wrap-aware [-180..180].
-                                let mut diff = angle - yaw_deg + 90.0;
-                                while diff > 180.0 {
-                                    diff -= 360.0;
-                                }
-                                while diff < -180.0 {
-                                    diff += 360.0;
-                                }
-                                if diff.abs() > compass_fov * 0.5 + 5.0 {
-                                    return None;
-                                }
-                                let px = compass_x
-                                    + compass_w * 0.5
-                                    + (diff / compass_fov) * compass_w;
-                                Some(px)
+                        let next = format!("{phase_label}  {:02}:{:02}", timer as i32 / 60, timer as i32 % 60);
+                        let mut chips = Vec::new();
+                        if let Some(z) = self.zone_match.as_ref() {
+                            // (Match réseau : les autres joueurs remplacent les bots.)
+                            let (others, others_alive) = if z.networked {
+                                (self.remote_players.len(), self.remote_players.iter().filter(|p| !p.is_dead).count())
+                            } else {
+                                (z.players.saturating_sub(1), self.bots.iter().filter(|b| !b.health.is_dead()).count())
                             };
-                        // Ticks tous les 30°.
-                        for tick in (0..360).step_by(15) {
-                            let angle = tick as f32;
-                            let Some(px) = degrees_to_px(angle) else { continue };
-                            let major = tick % 90 == 0;
-                            let tick_h = if major { 8.0 } else { 4.0 };
-                            let tick_w = if major { 2.0 } else { 1.0 };
-                            r.push_rect(
-                                px - tick_w * 0.5,
-                                compass_y + compass_h - tick_h - 2.0,
-                                tick_w,
-                                tick_h,
-                                [1.0, 0.95, 0.85, 0.85],
-                            );
-                            // Labels cardinaux (N/E/S/W) aux multiples de 90°.
-                            if major {
-                                // yaw 0 → E (Est), 90 → N, 180 → W, 270 → S
-                                let label = match tick {
-                                    0 => "E",
-                                    90 => "N",
-                                    180 => "W",
-                                    270 => "S",
-                                    _ => continue,
-                                };
-                                let lscale = 1.2_f32;
-                                let lw = 8.0 * lscale;
-                                r.push_text(
-                                    px - lw * 0.5,
-                                    compass_y + 2.0,
-                                    lscale,
-                                    [1.0, 1.0, 1.0, 0.95],
-                                    label,
-                                );
-                            }
-                        }
-                        // **Pip ring center** — petit triangle jaune sous le
-                        // strip indiquant la direction vers le centre safe.
-                        let center = ring.current_center();
-                        let dx = center.x - self.player.origin.x;
-                        let dy = center.y - self.player.origin.y;
-                        if dx * dx + dy * dy > 4.0 {
-                            // atan2(y,x) en radians puis conversion deg.
-                            let center_yaw = dy.atan2(dx).to_degrees();
-                            if let Some(px) = degrees_to_px(center_yaw) {
-                                let pip_size = 6.0_f32;
-                                // Triangle approximé : 3 carrés stair-stepped
-                                // pointant vers le bas (le strip est au-dessus).
-                                for k in 0..pip_size as i32 {
-                                    let t = k as f32;
-                                    let half_w = pip_size - t;
-                                    r.push_rect(
-                                        px - half_w,
-                                        compass_y + compass_h + t,
-                                        half_w * 2.0,
-                                        1.0,
-                                        [1.0, 0.85, 0.20, 0.95],
-                                    );
-                                }
-                            }
-                        }
-                        // Pip joueur central — petit triangle blanc fixe.
-                        let center_px = compass_x + compass_w * 0.5;
-                        for k in 0..5 {
-                            let t = k as f32;
-                            let half_w = 5.0 - t;
-                            r.push_rect(
-                                center_px - half_w,
-                                compass_y - t - 1.0,
-                                half_w * 2.0,
-                                1.0,
-                                [1.0, 1.0, 1.0, 0.95],
-                            );
-                        }
-
-                        let survivors_line = format!("ALIVE: {alive_total}");
-                        let s_scale = 1.6_f32;
-                        let s_px = s_scale * 8.0 * survivors_line.len() as f32;
-                        let s_x = (fw - s_px) * 0.5;
-                        let s_y = ly + scale * 8.0 + 16.0;
-                        // Couleur rouge → orange selon densité — 1 = endgame
-                        // critique, 10+ = early game tranquille.
-                        let s_color = if alive_total <= 3 {
-                            // Pulse à la fin : "tu peux gagner"
-                            let p = 0.5 + 0.5 * (now * 4.0).sin();
-                            [1.0, 0.30 + 0.20 * p, 0.20 + 0.10 * p, 1.0]
-                        } else if alive_total <= 8 {
-                            [1.0, 0.55, 0.20, 1.0]
+                            let alive = others_alive + usize::from(!self.player_health.is_dead());
+                            chips.push((Some(Icon::Diamond), hud_ascii(&z.place).to_uppercase(), hud::AMBER));
+                            chips.push((Some(Icon::People), format!("{alive} / {}", others + 1), if alive <= 3 { hud::RED } else { hud::TEXT }));
+                            chips.push((Some(Icon::Skull), self.frags.to_string(), hud::TEXT));
                         } else {
-                            [1.0, 0.85, 0.45, 1.0]
-                        };
-                        r.push_text(s_x + 1.0, s_y + 1.0, s_scale, [0.0, 0.0, 0.0, 0.85], &survivors_line);
-                        r.push_text(s_x, s_y, s_scale, s_color, &survivors_line);
+                            chips.push((Some(Icon::Diamond), format!("RADIUS {:.0} M", radius * 0.25), hud::AMBER));
+                        }
+                        chips.push((Some(Icon::Clock), next, clock));
+                        hud::chips(r, fw * 0.5, 76.0, &chips);
+                        let to_center = (ring.current_center() - self.player.origin).truncate();
+                        let target = (to_center.length() > 2.0).then(|| to_center.y.atan2(to_center.x).to_degrees());
+                        hud::compass(r, fw * 0.5, 16.0, self.player.view_angles.yaw, target);
 
                         // POI markers monde **retirés** (v0.9.5+) —
                         // l'utilisateur préfère un terrain "propre"
@@ -18508,12 +18507,8 @@ impl ApplicationHandler for App {
                         if !ring.contains(self.player.origin)
                             && !self.zone_match.as_ref().is_some_and(|z| z.drop.is_some())
                         {
-                            let border = 30.0_f32;
-                            let pulse = 0.30 + 0.20 * (now * 4.0).sin().abs();
-                            r.push_rect(0.0, 0.0, fw, border, [0.85, 0.10, 0.10, pulse]);
-                            r.push_rect(0.0, fh - border, fw, border, [0.85, 0.10, 0.10, pulse]);
-                            r.push_rect(0.0, 0.0, border, fh, [0.85, 0.10, 0.10, pulse]);
-                            r.push_rect(fw - border, 0.0, border, fh, [0.85, 0.10, 0.10, pulse]);
+                            let pulse = 0.45 + 0.25 * (now * 4.0).sin().abs();
+                            hud::frame_flash(r, fw, fh, 90.0, hud::fade(hud::RED, pulse));
 
                             // **Safe-zone arrow** (v0.9.5++) — flèche jaune
                             // au centre haut indiquant le cap à prendre pour
@@ -18545,25 +18540,10 @@ impl ApplicationHandler for App {
                                 // 3 segments stair-stepped.  Pour un push_rect
                                 // axis-aligned, on approxime avec une croix
                                 // radiale rotée — points à (cos, sin) * r.
-                                let ang = rel - std::f32::consts::FRAC_PI_2; // 0 = up
-                                let len = 24.0_f32;
+                                // (Écran : un angle positif tourne à gauche.)
                                 let alpha = 0.65 + 0.35 * (now * 3.0).sin().abs();
-                                let arrow_col = [1.0, 0.85, 0.20, alpha];
-                                // Pointe : 3 carrés stair-steppés vers l'avant.
-                                for k in 0..len as i32 {
-                                    let t = k as f32;
-                                    let px = cx + ang.cos() * t;
-                                    let py = cy + ang.sin() * t;
-                                    r.push_rect(px - 1.5, py - 1.5, 3.0, 3.0, arrow_col);
-                                }
-                                // Distance numérique sous la flèche.
-                                let dist_str = format!("{:.0}u", dist);
-                                let d_scale = 1.2_f32;
-                                let d_px = d_scale * 8.0 * dist_str.len() as f32;
-                                let d_x = cx - d_px * 0.5;
-                                let d_y = cy + len + 8.0;
-                                r.push_text(d_x + 1.0, d_y + 1.0, d_scale, [0.0, 0.0, 0.0, 0.85], &dist_str);
-                                r.push_text(d_x, d_y, d_scale, arrow_col, &dist_str);
+                                r.ui().push_icon(Icon::Cursor, cx, cy, 52.0, -rel, hud::fade(hud::AMBER, alpha));
+                                hud::centered(r, cx, cy + 34.0, 2.2, hud::AMBER, 0.05, &format!("SAFE ZONE  {:.0} M", dist * 0.25));
                             }
                         }
                     }
@@ -18584,7 +18564,8 @@ impl ApplicationHandler for App {
                         boom_near,
                         &self.kill_feed,
                         &self.floating_damages,
-                        self.input.scoreboard,
+                        // DEBUG : Q3_SCOREBOARD=1 le garde ouvert (captures).
+                        self.input.scoreboard || std::env::var_os("Q3_SCOREBOARD").is_some(),
                         // (Fin de match en zone : pas de tableau des 99
                         // scores sous le bilan — le classement est plus bas.)
                         if self.zone_match.as_ref().is_some_and(|z| z.rank.is_some()) {
@@ -18596,6 +18577,7 @@ impl ApplicationHandler for App {
                         self.local_team,
                         self.match_winner.as_ref(),
                         time_remaining,
+                        self.terrain.is_none(),
                         &powerup_remaining,
                         now,
                         self.last_damage_dir,
@@ -18606,7 +18588,14 @@ impl ApplicationHandler for App {
                         self.air_left,
                         self.held_item,
                         self.last_death_cause.as_ref(),
-                        self.player.velocity.truncate().length(),
+                        // (Ni en avion, ni au volant : d'autres cadrans s'en chargent.)
+                        if self.driving.is_some()
+                            || self.zone_match.as_ref().is_some_and(|z| z.drop.is_some())
+                        {
+                            0.0
+                        } else {
+                            self.player.velocity.truncate().length()
+                        },
                         self.player_streak,
                         self.total_shots,
                         self.total_hits,
@@ -18691,6 +18680,8 @@ impl ApplicationHandler for App {
                                 (s.width as f32, s.height as f32)
                             })
                             .unwrap_or((self.init_width as f32, self.init_height as f32));
+                        let zoom = r.ui().zoom();
+                        r.ui().set_zoom(1.0);
                         Self::editor_draw_panel_static(
                             r,
                             &self.editor_panel,
@@ -18700,6 +18691,7 @@ impl ApplicationHandler for App {
                             sw_px,
                             sh_px,
                         );
+                        r.ui().set_zoom(zoom);
                     }
                     // **Mini-map** (V3a) — toujours affichée en jeu.
                     // Zone top-left, n'interfère pas avec les autres
@@ -18741,7 +18733,7 @@ impl ApplicationHandler for App {
                     }
                     // **Buggy** : compteur au volant, invite à monter à côté.
                     if !self.vehicles.is_empty() {
-                        let (fw, fh) = (r.width() as f32, r.height() as f32);
+                        let (fw, fh) = (r.hud_size().0, r.hud_size().1);
                         let at = self.player.origin;
                         let dropping = self.zone_match.as_ref().is_some_and(|z| z.drop.is_some());
                         let text = if let Some(v) = self.driving.and_then(|i| self.vehicles.get(i)) {
@@ -18754,31 +18746,32 @@ impl ApplicationHandler for App {
                                 (_, true) => "ROAD",
                                 (_, false) => "OFF-ROAD",
                             };
-                            Some(format!(
-                                "SPEED {:.0}    {ground}    HULL {:.0}    E: EXIT    SPACE: BRAKE",
-                                v.speed.abs(),
-                                v.health
-                            ))
+                            let (safe_x, safe_w) = hud_safe_rect_x(fw, fh);
+                            let top = v.kind.top_speed();
+                            hud::dashboard(r, safe_x + safe_w - 130.0, fh - 250.0, (v.speed, top), v.health / v.kind.full_health(), ground);
+                            Some("E: EXIT    SPACE: BRAKE".to_string())
                         } else if !dropping
                             && self
                                 .vehicles
                                 .iter()
                                 .any(|v| !v.wrecked() && (v.pos - at).length() < crate::vehicle::BOARD_REACH)
                         {
-                            Some("E: DRIVE".to_string())
+                            let near = self.vehicles.iter().filter(|v| !v.wrecked());
+                            let near = near.min_by(|a, b| (a.pos - at).length().total_cmp(&(b.pos - at).length()));
+                            Some(format!("E: DRIVE {}", near.map_or("", |v| v.kind.label())))
                         } else {
                             None
                         };
                         if let Some(text) = text {
-                            r.push_text((fw - text.len() as f32 * 16.0) * 0.5, fh * 0.67, 2.0, [1.0, 0.92, 0.55, 1.0], &text);
+                            hud::prompts(r, fw * 0.5, fh * 0.70, &text);
                         }
                     }
                     // **Annonce** (ravitaillement) et aide d'ouverture des caisses.
                     if let Some(z) = self.zone_match.as_ref() {
-                        let fw = r.width() as f32;
-                        let fh = r.height() as f32;
+                        let fw = r.hud_size().0;
+                        let fh = r.hud_size().1;
                         if let Some((text, _)) = z.note.filter(|n| self.time_sec < n.1) {
-                            r.push_text((fw - text.len() as f32 * 16.0) * 0.5, 84.0, 2.0, [1.0, 0.4, 0.3, 1.0], text);
+                            hud::centered(r, fw * 0.5, 166.0, 2.8, hud::RED, 0.1, text);
                         }
                         let at = self.player.origin;
                         let hint = if z.crates.iter().any(|c| !c.opened && (c.pos - at).length() < CRATE_REACH) {
@@ -18789,11 +18782,11 @@ impl ApplicationHandler for App {
                             None
                         };
                         if let Some(hint) = hint.filter(|_| z.drop.is_none()) {
-                            r.push_text((fw - hint.len() as f32 * 16.0) * 0.5, fh * 0.62, 2.0, [1.0, 0.92, 0.55, 1.0], hint);
+                            hud::prompts(r, fw * 0.5, fh * 0.63, hint);
                         }
                     }
                     // **Repère** : distance et côté où tourner, sous le bandeau.
-                    if let Some(m) = self.zone_match.as_ref().and_then(|z| z.marker) {
+                    if let Some(m) = self.zone_match.as_ref().filter(|_| self.match_winner.is_none()).and_then(|z| z.marker) {
                         let to = m - self.player.origin;
                         let rel = (to.y.atan2(to.x).to_degrees() - self.player.view_angles.yaw + 540.0)
                             .rem_euclid(360.0)
@@ -18805,13 +18798,16 @@ impl ApplicationHandler for App {
                         } else {
                             "TURN RIGHT"
                         };
-                        let label = format!("MARKER {:.0}    {side}", to.truncate().length());
-                        let fw = r.width() as f32;
-                        r.push_text((fw - label.len() as f32 * 12.0) * 0.5, 50.0, 1.5, [1.0, 0.88, 0.15, 1.0], &label);
+                        let label = format!("MARKER  {:.0} M  {side}", to.truncate().length() * 0.25);
+                        let fw = r.hud_size().0;
+                        hud::centered(r, fw * 0.5, 124.0, 2.2, hud::AMBER, 0.05, &label);
                     }
                     // **Prochaine zone** : distance et cap tant qu'on n'y est pas.
                     if let Some((c, radius)) =
-                        self.br_ring.as_ref().filter(|_| self.zone_match.is_some()).and_then(|g| g.next_circle())
+                        self.br_ring
+                            .as_ref()
+                            .filter(|_| self.zone_match.is_some() && self.match_winner.is_none())
+                            .and_then(|g| g.next_circle())
                     {
                         let to = (c - self.player.origin).truncate();
                         let away = to.length() - radius;
@@ -18826,14 +18822,15 @@ impl ApplicationHandler for App {
                             } else {
                                 "TURN RIGHT"
                             };
-                            let label = format!("NEXT ZONE {away:.0}    {side}");
-                            let fw = r.width() as f32;
-                            r.push_text((fw - label.len() as f32 * 12.0) * 0.5, 70.0, 1.5, [1.0, 1.0, 1.0, 0.9], &label);
+                            let label = format!("NEXT ZONE  {:.0} M  {side}", away * 0.25);
+                            let fw = r.hud_size().0;
+                            hud::centered(r, fw * 0.5, 148.0, 1.9, hud::TEXT, 0.05, &label);
                         }
                     }
                     // **Carte plein écran** — touche M sur les cartes terrain.
                     // DEBUG : Q3_BIGMAP=1 l'ouvre d'office (captures).
-                    if self.big_map_open || std::env::var_os("Q3_BIGMAP").is_some() {
+                    let map_open = self.big_map_open || std::env::var_os("Q3_BIGMAP").is_some();
+                    if map_open {
                         if let Some(t) = self.terrain.clone() {
                             let rect = zoomed_map_rect(
                                 big_map_rect(&t, self.zone_match.as_ref().map(|z| (z.center, z.radius))),
@@ -18868,12 +18865,15 @@ impl ApplicationHandler for App {
                                 }
                             }
                             let textured = self.big_map_image_rect == Some(rect);
+                            // La carte remplace le HUD. (Curseur en pixels.)
+                            r.clear_hud();
+                            let zoom = r.ui().zoom();
                             draw_big_map(
                                 r,
                                 &t,
                                 (if textured { &[] } else { &self.big_map_runs }, rect, &self.vehicles),
                                 (self.player.origin, self.player.view_angles.yaw),
-                                self.cursor_pos,
+                                (self.cursor_pos.0 / zoom, self.cursor_pos.1 / zoom),
                                 (
                                     self.br_ring.as_ref().map(|g| (g.current_center(), g.current_radius())),
                                     self.br_ring.as_ref().and_then(|g| g.next_circle()),
@@ -18884,11 +18884,11 @@ impl ApplicationHandler for App {
                     }
                     // **Largage** : consignes, altitude et vitesse.
                     if let (Some(sky), Some(t)) = (
-                        self.zone_match.as_ref().and_then(|z| z.drop.as_ref()),
+                        self.zone_match.as_ref().filter(|z| !map_open && z.rank.is_none()).and_then(|z| z.drop.as_ref()),
                         self.terrain.as_ref(),
                     ) {
                         use crate::skydive::Stage;
-                        let (fw, fh) = (r.width() as f32, r.height() as f32);
+                        let (fw, fh) = (r.hud_size().0, r.hud_size().1);
                         let o = self.player.origin;
                         let alt = (o.z - 24.0 - t.height_at(o.x, o.y).max(t.meta.water_level)).max(0.0);
                         let hint = match sky.stage {
@@ -18896,27 +18896,26 @@ impl ApplicationHandler for App {
                             Stage::Freefall => "LOOK DOWN: DIVE    LOOK AHEAD: GLIDE    SPACE: IGNITE JETPACK",
                             _ => "JETPACK BRAKING    W: SPEED UP    S: SLOW DOWN    SPACE: CUT (RELIGHT IN TIME)",
                         };
-                        let gauge = format!("ALT {:.0}    SPEED {:.0}", alt, self.player.velocity.length());
-                        r.push_text((fw - hint.len() as f32 * 16.0) * 0.5, fh * 0.70, 2.0, [1.0, 0.92, 0.55, 1.0], hint);
-                        r.push_text((fw - gauge.len() as f32 * 16.0) * 0.5, fh * 0.70 + 30.0, 2.0, [0.85, 0.92, 1.0, 0.95], &gauge);
+                        let gauge = format!("{:.0} M   {:.0} M/S", alt * 0.25, self.player.velocity.length() * 0.25);
+                        hud::centered(r, fw * 0.5, fh * 0.62, 3.4, hud::TEXT, 0.1, &gauge);
+                        hud::prompts(r, fw * 0.5, fh * 0.70, hint);
                     }
                     // **Jauge de jetpack** (match en zone, une fois au sol).
-                    if self.zone_match.as_ref().is_some_and(|z| z.drop.is_none() && z.rank.is_none()) {
-                        let fh = r.height() as f32;
-                        let (x, y, w) = (24.0, fh - 92.0, 180.0);
+                    if !map_open && self.zone_match.as_ref().is_some_and(|z| z.drop.is_none() && z.rank.is_none()) {
+                        let fh = r.hud_size().1;
+                        let fw = r.hud_size().0;
                         let fill = (self.jet_fuel / JETPACK_TANK).clamp(0.0, 1.0);
-                        r.push_rect(x - 2.0, y - 2.0, w + 4.0, 16.0, [0.0, 0.0, 0.0, 0.6]);
-                        r.push_rect(x, y, w * fill, 12.0, [1.0, 0.62, 0.18, 0.95]);
-                        let label = if self.jet_fuel > 0.5 {
-                            format!("JETPACK {:.0}%    HOLD SPACE IN THE AIR", self.jet_fuel)
-                        } else {
-                            "JETPACK EMPTY    FIND A REFILL".to_string()
-                        };
-                        r.push_text(x, y - 18.0, 1.2, [1.0, 0.92, 0.55, 0.95], &label);
+                        let (w, x) = (430.0, hud_safe_rect_x(fw, fh).0 + hud::MARGIN);
+                        let y = fh - hud::MARGIN - 92.0 - 48.0;
+                        hud::plate(r, x, y, w, 38.0, 0.9);
+                        r.ui().push_icon(Icon::Rocket, x + 30.0, y + 19.0, 30.0, -std::f32::consts::FRAC_PI_2, hud::ORANGE);
+                        let text = if self.jet_fuel > 0.5 { "JETPACK" } else { "JETPACK EMPTY" };
+                        r.ui().push_label(x + 54.0, y + 12.0, 1.8, hud::TEXT, 0.03, text);
+                        hud::gauge(r, x + 186.0, y + 14.0, w - 206.0, 10.0, fill, hud::ORANGE);
                     }
                     // **Fin de match en zone** : rang du joueur.
                     if let Some((rank, z)) = self.zone_match.as_ref().and_then(|z| z.rank.map(|k| (k, z))) {
-                        let (fw, fh) = (r.width() as f32, r.height() as f32);
+                        let (fw, fh) = (r.hud_size().0, r.hud_size().1);
                         let t = z.survived as u32;
                         let line = format!(
                             "RANK #{} OF {}    KILLS {}    SURVIVED {:02}:{:02}",
@@ -18926,9 +18925,7 @@ impl ApplicationHandler for App {
                             t / 60,
                             t % 60
                         );
-                        let hint = "F5: PLAY AGAIN    ESC: MENU";
-                        r.push_text((fw - line.len() as f32 * 24.0) * 0.5, fh * 0.69, 3.0, [1.0, 0.92, 0.55, 1.0], &line);
-                        r.push_text((fw - hint.len() as f32 * 12.0) * 0.5, fh * 0.69 + 44.0, 1.5, [0.85, 0.92, 1.0, 0.9], hint);
+                        hud::centered(r, fw * 0.5, fh * 0.60, 3.2, hud::AMBER, 0.1, &line);
                         // Meilleurs chasseurs du match, joueur compris.
                         let mut board: Vec<(i64, String, bool)> = self
                             .bots
@@ -18937,12 +18934,15 @@ impl ApplicationHandler for App {
                             .collect();
                         board.push((self.frags as i64, "YOU".to_string(), true));
                         board.sort_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)));
-                        r.push_text((fw - 11.0 * 12.0) * 0.5, fh * 0.69 + 76.0, 1.5, [0.6, 0.8, 1.0, 0.9], "TOP HUNTERS");
-                        for (i, (kills, name, me)) in board.iter().take(5).enumerate() {
-                            let row = format!("{}. {:<16} {:>3}", i + 1, name, kills);
-                            let color = if *me { [1.0, 0.92, 0.55, 1.0] } else { [0.9, 0.9, 0.95, 0.9] };
-                            r.push_text((fw - row.len() as f32 * 12.0) * 0.5, fh * 0.69 + 98.0 + i as f32 * 18.0, 1.5, color, &row);
-                        }
+                        let rows: Vec<(String, String, [f32; 4])> = board
+                            .iter()
+                            .take(5)
+                            .enumerate()
+                            .map(|(i, (kills, name, me))| (format!("{}.  {name}", i + 1), kills.to_string(), if *me { hud::AMBER } else { hud::TEXT }))
+                            .collect();
+                        hud::centered(r, fw * 0.5, fh * 0.60 + 46.0, 2.0, hud::MUTED, 0.0, "TOP HUNTERS");
+                        hud::table(r, fw * 0.5 - 215.0, fh * 0.60 + 72.0, 430.0, &rows);
+                        hud::prompts(r, fw * 0.5, fh - 64.0, "F5: PLAY AGAIN    ESC: MENU");
                     }
                     // **Stats live overlay** (V3f) — toggle F8.
                     if self.show_stats_overlay {
@@ -18976,7 +18976,7 @@ impl ApplicationHandler for App {
                         );
                         let scale = HUD_SCALE;
                         let bw = banner.len() as f32 * 8.0 * scale;
-                        let fw = r.width() as f32;
+                        let fw = r.hud_size().0;
                         let bx = (fw - bw) * 0.5;
                         let by = 6.0;
                         r.push_rect(
@@ -18993,8 +18993,8 @@ impl ApplicationHandler for App {
                     // ouvrant les options. La fenêtre d'animation
                     // d'ouverture est très courte (120 ms).
                     if self.chat_wheel_open {
-                        let fw = r.width() as f32;
-                        let fh = r.height() as f32;
+                        let fw = r.hud_size().0;
+                        let fh = r.hud_size().1;
                         draw_chat_wheel(
                             r,
                             fw,
@@ -19020,9 +19020,10 @@ impl ApplicationHandler for App {
                         }
                         r.clear_hud();
                         r.show_video(VideoFit::Contain, 1.0);
-                        let fh = r.height() as f32;
+                        let fh = r.hud_size().1;
                         r.push_text(24.0, fh - 28.0, 1.5, [1.0, 1.0, 1.0, 0.45], "ANY KEY: SKIP");
                     } else if self.menu.open {
+                        r.clear_hud();
                         // **Fond animé** du menu principal, hors partie.
                         let in_game = self.world.is_some() || self.terrain.is_some();
                         if in_game {
@@ -19048,8 +19049,22 @@ impl ApplicationHandler for App {
                         if let Some(p) = self.pending_br.as_mut() {
                             p.1 = p.1.saturating_add(1);
                         }
-                        let fw = r.width() as f32;
-                        let fh = r.height() as f32;
+                        // **Aperçu de l'arène** sélectionnée.
+                        if let Some(name) = self.menu.wanted_preview().filter(|n| *n != self.menu.preview.0) {
+                            let image = ["jpg", "tga"].iter().find_map(|ext| {
+                                let bytes = self.vfs.read(&format!("levelshots/{name}.{ext}")).ok()?;
+                                Image::decode(&bytes, Some(ext)).ok()
+                            });
+                            if let Some(img) = image.as_ref() {
+                                // (Même texture que la carte plein écran.)
+                                r.set_map_image(img.width, img.height, &img.pixels);
+                                self.big_map_image_rect = None;
+                            }
+                            self.menu.preview = (name, image.is_some());
+                        }
+                        // (Le menu se met lui-même à l'échelle, en pixels.)
+                        r.ui().set_zoom(1.0);
+                        let (fw, fh) = r.hud_size();
                         self.menu.draw(r, &self.cvars, fw, fh);
                     } else {
                         self.menu_video = None;
@@ -19138,22 +19153,28 @@ impl ApplicationHandler for App {
                         // **Buggys** proches.
                         if !self.vehicles.is_empty() {
                             if !r.has_prop("veh_buggy") {
-                                r.upload_prop("veh_buggy", &crate::vehicle::buggy_mesh());
-                                r.upload_prop("veh_wheel", &crate::vehicle::wheel_mesh());
-                                r.upload_prop("veh_boat", &crate::vehicle::boat_mesh());
+                                for (name, mesh) in crate::garage::models() {
+                                    r.upload_prop(name, &mesh);
+                                }
                             }
                             let eye = self.player.origin;
+                            // En réseau, le serveur n'envoie que la position
+                            // et l'allure : assiette et roues se déduisent ici.
+                            if let Some(t) = self.terrain.as_ref().filter(|_| self.net.mode.is_client()) {
+                                for v in self.vehicles.iter_mut().filter(|v| v.speed != 0.0) {
+                                    v.settle(&|x, y| t.height_at(x, y), dt.min(0.1));
+                                }
+                            }
                             for v in self.vehicles.iter().filter(|v| (v.pos - eye).length() < 9000.0) {
-                                let body = v.chassis();
+                                let chassis = v.chassis();
                                 // (Épave : carcasse noircie.)
                                 let tint = if v.wrecked() { [0.16, 0.14, 0.13, 1.0] } else { [1.0; 4] };
+                                r.queue_prop(v.kind.model(), v.body().to_cols_array_2d(), tint);
                                 if v.kind == crate::vehicle::Kind::Boat {
-                                    r.queue_prop("veh_boat", body.to_cols_array_2d(), tint);
                                     continue;
                                 }
-                                r.queue_prop("veh_buggy", body.to_cols_array_2d(), tint);
                                 for i in 0..4 {
-                                    let wheel = body * v.wheel_local(i);
+                                    let wheel = chassis * v.wheel_local(i);
                                     r.queue_prop("veh_wheel", wheel.to_cols_array_2d(), tint);
                                 }
                             }
@@ -19399,6 +19420,7 @@ impl ApplicationHandler for App {
                             match stream.poll() {
                                 Some(crate::scenery::StreamEvent::Add { key, content }) => {
                                     self.scenery_colliders.add_sector(key, &content.colliders);
+                                    self.scenery_colliders.add_boxes(key, &content.boxes);
                                     r.scenery_set_sector(key, content.instances);
                                 }
                                 Some(crate::scenery::StreamEvent::Remove { key }) => {
@@ -19579,11 +19601,11 @@ impl ApplicationHandler for App {
 // `hud_helpers.rs` pour soulager `app.rs` (cf. split #55). Re-exposés
 // ici via `use` pour garder les call-sites inchangés dans le reste
 // du fichier.
+use crate::hud;
 use crate::hud_helpers::{
-    COL_WHITE, COL_GRAY, COL_YELLOW, COL_RED, COL_CONSOLE_BG, COL_CONSOLE_BORDER,
-    COL_PANEL_BG, COL_PANEL_EDGE, COL_PANEL_EDGE_DIM,
+    COL_WHITE, COL_GRAY, COL_YELLOW,
     HUD_SCALE, LINE_H,
-    hud_safe_rect_x, push_text_shadow, push_panel, push_bar_gradient,
+    hud_safe_rect_x, push_text_shadow, push_panel, 
 };
 
 /// Messages prédéfinis de la roue de chat rapide. Indexés 0..7,
@@ -19622,8 +19644,8 @@ const CHAT_WHEEL_MESSAGES: [(&str, &str); 8] = [
 ///   - Mil dot central : un petit point noir au pixel central pour
 ///     visée ultra-précise
 fn draw_railgun_scope_overlay(r: &mut Renderer, time_sec: f32) {
-    let w = r.width() as f32;
-    let h = r.height() as f32;
+    let w = r.hud_size().0;
+    let h = r.hud_size().1;
     let cx = w * 0.5;
     let cy = h * 0.5;
     // Vignette externe : on assombrit tout sauf un disque central via
@@ -19703,8 +19725,8 @@ fn draw_railgun_scope_overlay(r: &mut Renderer, time_sec: f32) {
 }
 
 fn draw_perf_overlay(r: &mut Renderer, frame_times: &[f32]) {
-    let w = r.width() as f32;
-    let h = r.height() as f32;
+    let w = r.hud_size().0;
+    let h = r.hud_size().1;
     // Collecte des frame times valides (> 0) dans un buffer trié pour
     // calculer les percentiles (1% low / 0.1% low — métriques modernes
     // qui révèlent les stutters cachés par la moyenne).
@@ -19819,19 +19841,7 @@ fn draw_perf_overlay(r: &mut Renderer, frame_times: &[f32]) {
 /// largeur radiale de l'anneau.  On prend 24 segments : assez pour que
 /// l'œil ne lise pas les marches à cette échelle.
 fn push_ring(r: &mut Renderer, cx: f32, cy: f32, radius: f32, thickness: f32, color: [f32; 4]) {
-    if radius < 0.5 {
-        return;
-    }
-    const N: usize = 24;
-    let step = std::f32::consts::TAU / N as f32;
-    let half_t = thickness * 0.5;
-    for i in 0..N {
-        let a = i as f32 * step;
-        let (s, c) = a.sin_cos();
-        let x = cx + c * radius - half_t;
-        let y = cy + s * radius - half_t;
-        r.push_rect(x, y, thickness, thickness, color);
-    }
+    r.ui().push_arc(cx, cy, radius, thickness, 0.0, std::f32::consts::TAU, color);
 }
 
 /// Dessine le crosshair associé au slot d'arme courant.  `spread` est
@@ -19996,39 +20006,16 @@ fn draw_item_respawn_timers(r: &mut Renderer, pickups: &[PickupGpu], now: f32) {
     // la vue centrale au lieu d'aider.
     entries.truncate(5);
 
-    let char_w = 8.0 * HUD_SCALE;
-    let row_h = LINE_H;
-    let panel_w = 9.0 * char_w + 16.0; // "MH  12.3s" + padding
-    let panel_h = row_h * (entries.len() as f32) + 16.0;
-    let panel_x = 12.0;
-    // Sous le pastille netvr (≈ 60 px) pour ne pas la chevaucher.
-    let panel_y = 80.0;
-
-    // Fond sombre + liseré accent — même langage visuel que les autres
-    // panneaux HUD.
-    r.push_rect(panel_x, panel_y, panel_w, panel_h, [0.05, 0.07, 0.10, 0.75]);
-    r.push_rect(panel_x, panel_y, 2.0, panel_h, [0.30, 0.55, 0.85, 1.0]);
-
-    for (i, (label, remaining, col)) in entries.iter().enumerate() {
-        let y = panel_y + 8.0 + (i as f32) * row_h;
-        // Format : sous 10 s → "9.4s" pour un effet tic-tac visuel ;
-        // au-dessus → "MM:SS" pour les longs cooldowns powerup (120 s).
-        let countdown = if *remaining < 10.0 {
-            format!("{:>4.1}s", remaining)
-        } else {
+    let rows: Vec<(String, String, [f32; 4])> = entries
+        .iter()
+        .map(|(label, remaining, color)| {
             let secs = remaining.ceil() as i32;
-            format!("{:02}:{:02}", secs / 60, secs % 60)
-        };
-        push_text_shadow(r, panel_x + 8.0, y, HUD_SCALE, *col, label);
-        push_text_shadow(
-            r,
-            panel_x + panel_w - char_w * 5.5,
-            y,
-            HUD_SCALE,
-            COL_WHITE,
-            &countdown,
-        );
-    }
+            let clock = if *remaining < 10.0 { format!("{remaining:.1}") } else { format!("{}:{:02}", secs / 60, secs % 60) };
+            (label.to_string(), clock, *color)
+        })
+        .collect();
+    let (w, h) = r.hud_size();
+    hud::table(r, hud_safe_rect_x(w, h).0 + hud::MARGIN, 84.0, 190.0, &rows);
 }
 
 /// Rend la roue de chat rapide centrée à l'écran. 8 secteurs de 45°
@@ -20178,49 +20165,23 @@ fn draw_stats_live(
     time_alive: f32,
     match_elapsed: f32,
 ) {
-    let lines = [
-        format!("FRAGS    {frags}"),
-        format!("DEATHS   {deaths}"),
-        format!(
-            "K/D      {:.2}",
-            if deaths == 0 { frags as f32 } else { frags as f32 / deaths as f32 }
-        ),
-        format!(
-            "ACC      {}%",
-            if total_shots > 0 {
-                ((total_hits as f32 / total_shots as f32) * 100.0).round() as i32
-            } else {
-                0
-            }
-        ),
-        format!("ALIVE    {:.0}s", time_alive),
-        format!(
-            "F/MIN    {:.1}",
-            if match_elapsed > 1.0 { frags as f32 * 60.0 / match_elapsed } else { 0.0 }
-        ),
-    ];
-    let scale = HUD_SCALE * 0.85;
-    let char_w = 8.0 * scale;
-    let line_h = 8.0 * scale + 2.0;
-    let panel_w = 14.0 * char_w + 16.0;
-    let panel_h = lines.len() as f32 * line_h + 12.0;
-    let fw = r.width() as f32;
-    let fh = r.height() as f32;
-    let x = fw - panel_w - 12.0;
-    let y = fh - panel_h - 220.0; // au-dessus du panel ammo
-    r.push_rect(x, y, panel_w, panel_h, [0.04, 0.05, 0.08, 0.78]);
-    r.push_rect(x, y, 2.0, panel_h, [0.30, 0.55, 0.85, 0.95]);
-    for (i, line) in lines.iter().enumerate() {
-        push_text_shadow(
-            r,
-            x + 8.0,
-            y + 6.0 + i as f32 * line_h,
-            scale,
-            COL_GRAY,
-            line,
-        );
-    }
+    let accuracy = if total_shots > 0 { total_hits as f32 / total_shots as f32 * 100.0 } else { 0.0 };
+    let rows = [
+        ("FRAGS", frags.to_string()),
+        ("DEATHS", deaths.to_string()),
+        ("K/D", format!("{:.2}", frags as f32 / deaths.max(1) as f32)),
+        ("ACCURACY", format!("{accuracy:.0}%")),
+        ("ALIVE", format!("{time_alive:.0} S")),
+        ("FRAGS/MIN", format!("{:.1}", if match_elapsed > 1.0 { frags as f32 * 60.0 / match_elapsed } else { 0.0 })),
+    ]
+    .map(|(label, value)| (label.to_string(), value, hud::MUTED));
+    let (w, h) = r.hud_size();
+    let (safe_x, safe_w) = hud_safe_rect_x(w, h);
+    hud::table(r, safe_x + safe_w - hud::MARGIN - 230.0, h - 380.0, 230.0, &rows);
 }
+
+/// Côté de la mini-carte, en unités d'interface.
+const MINIMAP_SIZE: f32 = 250.0;
 
 /// **Mini-map dynamique** (V3a) — top-left, 180×180 px, top-down view
 /// de la map. Affiche le joueur (jaune, flèche orientée yaw), bots
@@ -20254,13 +20215,14 @@ fn draw_minimap(
     //  * Compass NESW marqués sur les 4 bords intérieurs
     //  * Rose des vents : N en haut (Y+ = nord), E droite (X+)
     //  * Hors-zone : flèche directionnelle vers le centre safe
-    let mm_size = 240.0_f32;
+    let mm_size = MINIMAP_SIZE;
     // Top-right : on suppose un écran 1920×1080 minimum (sinon le
     // panneau stats top-right reculera).  L'ancrage à droite via le
     // renderer width.
-    let screen_w = r.width() as f32;
-    let mm_x = screen_w - mm_size - 16.0;
-    let mm_y = 16.0_f32;
+    let (screen_w, screen_h) = r.hud_size();
+    let (safe_x, safe_w) = hud_safe_rect_x(screen_w, screen_h);
+    let mm_x = safe_x + safe_w - mm_size - hud::MARGIN;
+    let mm_y = 24.0_f32;
 
     // ─── Auto-zoom ───
     // En BR : on veut voir le ring entier + un peu de marge.
@@ -20295,45 +20257,18 @@ fn draw_minimap(
     };
 
     // ─── Fond + cadre ───
-    // Halo extérieur cyan-bleu (style Apex Legends).
-    r.push_rect(mm_x - 4.0, mm_y - 4.0, mm_size + 8.0, mm_size + 8.0,
-        [0.20, 0.40, 0.70, 0.30]);
-    r.push_rect(mm_x - 2.0, mm_y - 2.0, mm_size + 4.0, mm_size + 4.0,
-        [0.30, 0.55, 0.85, 0.65]);
-    r.push_rect(mm_x, mm_y, mm_size, mm_size, [0.04, 0.06, 0.10, 0.88]);
-    // 4 coin markers (L-shape) pour un look "tactique".
-    let corner_len = 14.0_f32;
-    let corner_thick = 2.0_f32;
-    let corner_col = [0.40, 0.75, 1.0, 0.95];
-    // Top-left
-    r.push_rect(mm_x, mm_y, corner_len, corner_thick, corner_col);
-    r.push_rect(mm_x, mm_y, corner_thick, corner_len, corner_col);
-    // Top-right
-    r.push_rect(mm_x + mm_size - corner_len, mm_y, corner_len, corner_thick, corner_col);
-    r.push_rect(mm_x + mm_size - corner_thick, mm_y, corner_thick, corner_len, corner_col);
-    // Bottom-left
-    r.push_rect(mm_x, mm_y + mm_size - corner_thick, corner_len, corner_thick, corner_col);
-    r.push_rect(mm_x, mm_y + mm_size - corner_len, corner_thick, corner_len, corner_col);
-    // Bottom-right
-    r.push_rect(mm_x + mm_size - corner_len, mm_y + mm_size - corner_thick, corner_len, corner_thick, corner_col);
-    r.push_rect(mm_x + mm_size - corner_thick, mm_y + mm_size - corner_len, corner_thick, corner_len, corner_col);
-
-    // ─── Compass NESW sur bords intérieurs ───
-    let cardinal_col = [0.85, 0.92, 1.0, 0.90];
-    let cardinal_scale = 1.0_f32;
-    let cw = 8.0 * cardinal_scale;
-    // N en haut centre
-    r.push_text(mm_x + mm_size * 0.5 - cw * 0.5, mm_y + 3.0,
-                cardinal_scale, cardinal_col, "N");
-    // S en bas centre
-    r.push_text(mm_x + mm_size * 0.5 - cw * 0.5, mm_y + mm_size - 8.0 * cardinal_scale - 3.0,
-                cardinal_scale, cardinal_col, "S");
-    // E à droite milieu
-    r.push_text(mm_x + mm_size - cw - 3.0, mm_y + mm_size * 0.5 - 4.0 * cardinal_scale,
-                cardinal_scale, cardinal_col, "E");
-    // W à gauche milieu
-    r.push_text(mm_x + 3.0, mm_y + mm_size * 0.5 - 4.0 * cardinal_scale,
-                cardinal_scale, cardinal_col, "W");
+    hud::plate(r, mm_x - 6.0, mm_y - 6.0, mm_size + 12.0, mm_size + 12.0, 1.0);
+    // Repères de distance : deux cercles et une croix discrète.
+    let (mid_x, mid_y) = (mm_x + mm_size * 0.5, mm_y + mm_size * 0.5);
+    let guide = hud::rgb(0x8FB4DC, 0.16);
+    for t in [0.24, 0.48] {
+        r.ui().push_arc(mid_x, mid_y, mm_size * t, 1.3, 0.0, std::f32::consts::TAU, guide);
+    }
+    r.ui().push_line([mid_x, mm_y + 20.0], [mid_x, mm_y + mm_size - 20.0], 1.0, guide);
+    r.ui().push_line([mm_x + 20.0, mid_y], [mm_x + mm_size - 20.0, mid_y], 1.0, guide);
+    for (x, y, name) in [(mid_x, mm_y + 4.0, "N"), (mid_x, mm_y + mm_size - 18.0, "S"), (mm_x + 11.0, mid_y - 7.0, "W"), (mm_x + mm_size - 11.0, mid_y - 7.0, "E")] {
+        hud::centered(r, x, y, 1.8, if name == "N" { hud::ORANGE } else { hud::MUTED }, 0.05, name);
+    }
 
     // Helper : test si un screen pos est dans le minimap.
     let in_mm = |sx: f32, sy: f32| -> bool {
@@ -20354,12 +20289,15 @@ fn draw_minimap(
         } else {
             (0.0, std::f32::consts::TAU)
         };
-        for k in 0..72 {
+        let mut last: Option<[f32; 2]> = None;
+        for k in 0..=72 {
             let theta = a0 + (k as f32 / 72.0 - 0.5) * span;
             let (sx, sy) = (cx + theta.cos() * r_px, cy - theta.sin() * r_px);
-            if in_mm(sx, sy) {
-                r.push_rect(sx - 1.5, sy - 1.5, 3.0, 3.0, color);
+            let here = in_mm(sx, sy).then_some([sx, sy]);
+            if let (Some(a), Some(b)) = (last, here) {
+                r.ui().push_line(a, b, 2.4, color);
             }
+            last = here;
         }
     };
     if let Some((c, radius)) = br_ring {
@@ -20371,12 +20309,8 @@ fn draw_minimap(
         let to = (c - player_pos).truncate();
         if to.length() > radius {
             let dir = to.normalize_or_zero();
-            for k in 3..14 {
-                let (sx, sy) = (mm_x + mm_size * 0.5 + dir.x * k as f32 * 8.0, mm_y + mm_size * 0.5 - dir.y * k as f32 * 8.0);
-                if in_mm(sx, sy) {
-                    r.push_rect(sx - 1.0, sy - 1.0, 2.0, 2.0, [1.0, 1.0, 1.0, 0.8]);
-                }
-            }
+            let at = |d: f32| [mid_x + dir.x * d, mid_y - dir.y * d];
+            r.ui().push_line(at(20.0), at(mm_size * 0.40), 1.8, [1.0, 1.0, 1.0, 0.75]);
         }
     }
 
@@ -20392,39 +20326,16 @@ fn draw_minimap(
             3 => ([1.0, 0.55, 0.20, 0.90], 4.0),       // orange
             _ => ([0.60, 0.75, 1.0, 0.80], 3.0),       // blue-grey
         };
-        // Approximé en losange : 4 mini-rects centrés.
-        r.push_rect(sx - size, sy - 1.0, size * 2.0, 2.0, color);
-        r.push_rect(sx - 1.0, sy - size, 2.0, size * 2.0, color);
+        r.ui().push_icon(Icon::Diamond, sx, sy, size * 3.0, 0.0, color);
     }
 
     // ─── Joueur (rendered last, top of stack) ───
     let (px, py) = to_screen(player_pos);
     let yaw_rad = player_yaw.to_radians();
-    // Triangle directionnel : 3 points stair-stepped.
-    let arrow_len = 12.0_f32;
-    let arrow_back = 6.0_f32;
-    let cos_y = yaw_rad.cos();
-    let sin_y = yaw_rad.sin();
-    // Pointe avant
-    let tip_x = px + cos_y * arrow_len;
-    let tip_y = py - sin_y * arrow_len;
-    // Pour un look "flèche", on dessine 3 carrés stair-steppés depuis
-    // le centre vers la pointe, avec décroissance.
-    let steps = arrow_len as i32;
-    for k in 0..steps {
-        let t = k as f32 / steps as f32;
-        let x = px + cos_y * (k as f32);
-        let y = py - sin_y * (k as f32);
-        let half = (1.0 - t) * 3.0 + 1.0;
-        r.push_rect(x - half, y - half, half * 2.0, half * 2.0, [1.0, 0.92, 0.30, 1.0]);
-    }
-    // Tail dot (un peu derrière le centre).
-    let tail_x = px - cos_y * arrow_back;
-    let tail_y = py + sin_y * arrow_back;
-    r.push_rect(tail_x - 1.5, tail_y - 1.5, 3.0, 3.0, [1.0, 0.70, 0.10, 0.85]);
-    // Centre du joueur — point central plus opaque pour contraster.
-    r.push_rect(px - 2.0, py - 2.0, 4.0, 4.0, [1.0, 1.0, 0.50, 1.0]);
-    let _ = tip_x; let _ = tip_y;
+    // (Le curseur pointe vers le haut : cap 90° = nord.)
+    let heading = std::f32::consts::FRAC_PI_2 - yaw_rad;
+    r.ui().push_icon(Icon::Cursor, px, py, 25.0, heading, [0.0, 0.0, 0.0, 0.8]);
+    r.ui().push_icon(Icon::Cursor, px, py, 20.0, heading, hud::AMBER);
 
     // ─── Hors-zone : flèche vers centre safe ───
     if let Some((ring_center, ring_radius)) = br_ring {
@@ -20438,15 +20349,7 @@ fn draw_minimap(
             let edge_radius = mm_size * 0.45; // proche du bord
             let ex = mm_x + mm_size * 0.5 + theta.cos() * edge_radius;
             let ey = mm_y + mm_size * 0.5 - theta.sin() * edge_radius;
-            // Triangle clignotant rouge.
-            for k in 0..6 {
-                let t = k as f32 / 6.0;
-                let x = ex - theta.cos() * (k as f32 * 1.5);
-                let y = ey + theta.sin() * (k as f32 * 1.5);
-                let half = (1.0 - t) * 4.0 + 1.0;
-                r.push_rect(x - half, y - half, half * 2.0, half * 2.0,
-                            [1.0, 0.20, 0.20, 0.95]);
-            }
+            r.ui().push_icon(Icon::Cursor, ex, ey, 20.0, std::f32::consts::FRAC_PI_2 - theta, hud::RED);
         }
     }
 
@@ -20535,6 +20438,8 @@ fn draw_hud(
     match_winner: Option<&KillActor>,
     // Secondes restantes avant timelimit. Rendu en `mm:ss`, rouge < 30s.
     time_remaining: f32,
+    // Score et chrono d'arène en haut (la Battle Royale a son bandeau).
+    show_score: bool,
     // Secondes restantes par powerup — indexé par `PowerupKind::index()`.
     // `None` sur un slot = powerup inactif. On affiche un badge par
     // powerup actif, empilé verticalement en haut au centre.
@@ -20634,8 +20539,8 @@ fn draw_hud(
     // que le joueur sente venir le moment où il faudra switch.
     low_ammo_severity: f32,
 ) {
-    let w = r.width() as f32;
-    let h = r.height() as f32;
+    let w = r.hud_size().0;
+    let h = r.hud_size().1;
 
     // Underwater tint : voile bleu cyan subtil couvrant tout l'écran,
     // modulé par un pulse lent (≈0.7 Hz) pour évoquer les caustiques.
@@ -20650,14 +20555,11 @@ fn draw_hud(
         // sombre et remplissage clamp(air_left / AIR_CAPACITY_SEC).
         // Couleur verte tant qu'il reste plus d'1/3, jaune ensuite, rouge
         // pulsant quand la jauge est vide (air épuisé → dégâts imminents).
-        let bar_w = 240.0;
-        let bar_h = 8.0;
+        let bar_w = 300.0;
+        let bar_h = 12.0;
         let bar_x = (w - bar_w) * 0.5;
-        let bar_y = h - 72.0;
+        let bar_y = h * 0.78;
         let ratio = (air_left / AIR_CAPACITY_SEC).clamp(0.0, 1.0);
-        // Fond sombre + bordure.
-        r.push_rect(bar_x - 2.0, bar_y - 2.0, bar_w + 4.0, bar_h + 4.0,
-            [0.0, 0.0, 0.0, 0.55]);
         let fill_color = if air_left <= 0.0 {
             let p = 0.5 + 0.5 * (now * std::f32::consts::TAU * 2.5).sin();
             [1.0, 0.15 + 0.2 * p, 0.15, 0.9]
@@ -20666,7 +20568,7 @@ fn draw_hud(
         } else {
             [0.3, 0.85, 1.0, 0.9]
         };
-        r.push_rect(bar_x, bar_y, bar_w * ratio.max(0.02), bar_h, fill_color);
+        hud::gauge(r, bar_x, bar_y, bar_w, bar_h, ratio.max(0.02), fill_color);
     }
 
     // ─── Armor absorb flash ────────────────────────────────────────
@@ -20681,13 +20583,7 @@ fn draw_hud(
         let remaining = armor_flash_until - now;
         let ratio = (remaining / ARMOR_FLASH_SEC).clamp(0.0, 1.0);
         let alpha = ratio * 0.45;
-        let thick = 24.0;
-        let col = [0.25, 0.85, 1.0, alpha];
-        // 4 barres du cadre (haut, bas, gauche, droite).
-        r.push_rect(0.0, 0.0, w, thick, col);
-        r.push_rect(0.0, h - thick, w, thick, col);
-        r.push_rect(0.0, thick, thick, h - 2.0 * thick, col);
-        r.push_rect(w - thick, thick, thick, h - 2.0 * thick, col);
+        hud::frame_flash(r, w, h, 60.0, [0.25, 0.85, 1.0, alpha * 1.4]);
     }
 
     // ─── Low-ammo edge pulse ──────────────────────────────────────
@@ -20711,7 +20607,7 @@ fn draw_hud(
             0.15 - 0.10 * s,
             alpha,
         ];
-        r.push_rect(0.0, h - thick, w, thick, col);
+        hud::edges(r, w, h, thick * 2.5, col, [0.0, 0.0, 1.0, 0.0]);
     }
 
     // ─── Pain vignette ─────────────────────────────────────────────
@@ -20759,11 +20655,7 @@ fn draw_hud(
         // distinct du wash central, sans masquer le HUD.
         let edge_alpha = ratio * 0.65;
         let edge_col = [col[0], col[1], col[2], edge_alpha];
-        let edge_thick = 18.0;
-        r.push_rect(0.0, 0.0, w, edge_thick, edge_col);
-        r.push_rect(0.0, h - edge_thick, w, edge_thick, edge_col);
-        r.push_rect(0.0, edge_thick, edge_thick, h - 2.0 * edge_thick, edge_col);
-        r.push_rect(w - edge_thick, edge_thick, edge_thick, h - 2.0 * edge_thick, edge_col);
+        hud::frame_flash(r, w, h, 110.0, edge_col);
     }
 
     // ─── Lightning flash atmosphérique (BR) ───────────────────────
@@ -20781,174 +20673,32 @@ fn draw_hud(
         r.push_rect(0.0, 0.0, w, h, [0.92, 0.95, 1.00, alpha]);
     }
 
-    // Ligne d'état permanente en haut à gauche — version discrète (debug
-    // position), restera utile pour les speedrunners mais ne fait plus
-    // concurrence aux stats principales (déplacées vers un panneau propre).
-    let status = format!(
-        "pos {:>6.0} {:>6.0} {:>6.0}",
-        player_origin.x, player_origin.y, player_origin.z
-    );
-    push_text_shadow(r, 8.0, 8.0, HUD_SCALE * 0.8, COL_GRAY, &status);
-
-    // ─── Stats panel top-right (moderne) ───────────────────────────
-    // Panneau unique groupant HP / Armor / Frags / Deaths / Time — au
-    // lieu de 5 lignes isolées qui se battent avec l'arrière-plan.
-    // Largeur calibrée pour "FRAGS NN/NN" (texte le plus long),
-    // hauteur = 5 lignes + padding.
-    // Skip en mode spectateur — pas de HP/Armor/Ammo à afficher
-    // (le slot ne reçoit pas de dégâts), seul le frag-feed reste utile.
-    let char_w = 8.0 * HUD_SCALE;
-    let stats_w = 200.0;
-    // `stats_y`/`stats_h` hoistés HORS du gate spectator car le kill-feed
-    // (qui s'affiche aussi pour le spectateur) les utilise pour son
-    // placement vertical.
-    let stats_h = LINE_H * 5.0 + 14.0;
-    let stats_y = 8.0;
-    // Ancrage right-edge clampé sur le rect HUD safe 16:9 : sur 32:9
-    // le bloc HP/Armor reste près du centre de l'écran au lieu d'être
-    // collé au bord physique droit où le joueur ne le voit plus.
+    // ─── Santé, armure, score ──────────────────────────────────────
+    // Ancrés sur la zone 16:9 : sur un écran très large, ils restent près
+    // du centre. (Spectateur : rien à montrer.)
     let (safe_x, safe_w) = hud_safe_rect_x(w, h);
-    let stats_x = safe_x + safe_w - stats_w - 8.0;
+    let (left, right, bottom) = (safe_x + hud::MARGIN, safe_x + safe_w - hud::MARGIN, h - hud::MARGIN);
     if !is_spectator {
-    let stats_h = LINE_H * 5.0 + 14.0;
-    push_panel(r, stats_x, stats_y, stats_w, stats_h);
-
-    // HP + barre graphique dégradée rouge→vert.
-    let hp_ratio = (health.current as f32 / health.max as f32).clamp(0.0, 1.0);
-    let hp_color = if health.current <= 25 {
-        COL_RED
-    } else if health.current <= 50 {
-        COL_YELLOW
-    } else {
-        COL_WHITE
-    };
-    let hp_text = format!("HP {:>3}", health.current.max(0));
-    let line_y = stats_y + 8.0;
-    push_text_shadow(
-        r,
-        stats_x + 10.0,
-        line_y,
-        HUD_SCALE,
-        hp_color,
-        &hp_text,
-    );
-    // Mini-barre à droite du chiffre, alignée sur la ligne HP.
-    let bar_x = stats_x + stats_w - 86.0;
-    let bar_w_px = 78.0;
-    let bar_h_px = 6.0;
-    let bar_y_offset = 5.0;
-    push_bar_gradient(
-        r,
-        bar_x,
-        line_y + bar_y_offset,
-        bar_w_px,
-        bar_h_px,
-        hp_ratio,
-        [1.0, 0.25, 0.20],
-        [0.30, 0.90, 0.40],
-    );
-
-    // Armor + barre cyan→bleu.
-    let armor_ratio = (armor as f32 / 200.0).clamp(0.0, 1.0);
-    let armor_text = format!("ARM {armor:>3}");
-    let line_y = stats_y + 8.0 + LINE_H;
-    push_text_shadow(
-        r,
-        stats_x + 10.0,
-        line_y,
-        HUD_SCALE,
-        COL_WHITE,
-        &armor_text,
-    );
-    push_bar_gradient(
-        r,
-        bar_x,
-        line_y + bar_y_offset,
-        bar_w_px,
-        bar_h_px,
-        armor_ratio,
-        [0.25, 0.50, 0.65],
-        [0.30, 0.85, 1.00],
-    );
-
-    // Frags.
-    let frags_text = format!("FRAGS {frags}/{FRAG_LIMIT}");
-    let frags_x = stats_x + stats_w - (frags_text.len() as f32 * char_w) - 10.0;
-    push_text_shadow(
-        r,
-        frags_x,
-        stats_y + 8.0 + LINE_H * 2.0,
-        HUD_SCALE,
-        COL_YELLOW,
-        &frags_text,
-    );
-
-    // Deaths.
-    let deaths_text = format!("DEATHS {deaths}");
-    let deaths_x = stats_x + stats_w - (deaths_text.len() as f32 * char_w) - 10.0;
-    push_text_shadow(
-        r,
-        deaths_x,
-        stats_y + 8.0 + LINE_H * 3.0,
-        HUD_SCALE,
-        COL_GRAY,
-        &deaths_text,
-    );
-
-    // Chrono mm:ss. Rouge < 30s (aka "last minute" agressif), jaune < 60s,
-    // gris sinon. Pendant l'intermission on fige à 00:00.
-    let clamp = if match_winner.is_some() { 0.0 } else { time_remaining };
-    let total = clamp.floor().max(0.0) as i32;
-    let mins = total / 60;
-    let secs = total % 60;
-    let time_text = format!("TIME {mins}:{secs:02}");
-    let time_color = if clamp <= 30.0 {
-        COL_RED
-    } else if clamp <= 60.0 {
-        COL_YELLOW
-    } else {
-        COL_GRAY
-    };
-    let time_x = stats_x + stats_w - (time_text.len() as f32 * char_w) - 10.0;
-    push_text_shadow(
-        r,
-        time_x,
-        stats_y + 8.0 + LINE_H * 4.0,
-        HUD_SCALE,
-        time_color,
-        &time_text,
-    );
-    } // fin if !is_spectator (stats panel)
+        hud::vitals(r, left, bottom, health.current, health.max, armor, now);
+    }
+    if show_score {
+        let clock = if match_winner.is_some() { 0.0 } else { time_remaining };
+        hud::score(r, w * 0.5, (frags, FRAG_LIMIT, deaths), clock);
+    }
 
     // Powerups actifs : un badge par powerup, empilé verticalement en
     // haut-centre. L'ordre (`PowerupKind::ALL`) place Quad en haut. Un
     // blink 2 Hz dans les 3 dernières secondes prévient l'expiration.
     {
-        let scale = HUD_SCALE * 1.8;
-        let cw = 8.0 * scale;
-        let line_h = 8.0 * scale + 4.0;
-        let mut row = 0;
+        let mut active = Vec::new();
         for kind in PowerupKind::ALL {
-            let Some(remaining) = powerup_remaining[kind.index()] else {
-                continue;
-            };
-            // Arrondi à l'entier le + proche : plus stable visuellement que
-            // floor (qui passerait "30" → "29" instantanément).
-            let shown = remaining.round().max(0.0) as i32;
-            let label = format!("{} {shown}", kind.hud_label());
-            // Alpha : plein, sauf blink dans les 3 dernières sec (2Hz).
-            let alpha = if remaining < 3.0 {
-                if (now * 4.0).sin() > 0.0 { 1.0 } else { 0.35 }
-            } else {
-                1.0
-            };
-            let mut color = kind.hud_color();
-            color[3] *= alpha;
-            let text_w = label.len() as f32 * cw;
-            let x = (w - text_w) * 0.5;
-            let y = 12.0 + row as f32 * line_h;
-            r.push_text(x, y, scale, color, &label);
-            row += 1;
+            let Some(remaining) = powerup_remaining[kind.index()] else { continue };
+            let blink = if remaining < 3.0 && (now * 4.0).sin() <= 0.0 { 0.35 } else { 1.0 };
+            let text = format!("{}  {}", kind.hud_label(), remaining.round().max(0.0) as i32);
+            active.push((Some(Icon::Diamond), text, hud::fade(kind.hud_color(), blink)));
+        }
+        if !active.is_empty() {
+            hud::chips(r, w * 0.5, if show_score { 92.0 } else { 124.0 }, &active);
         }
     }
 
@@ -20989,8 +20739,6 @@ fn draw_hud(
         // joueur lit "FRAG" au coup d'œil sans confondre avec un chiffre.
         let scale_mul = if d.is_frag { 1.6 } else { 1.0 };
         let dmg_scale = dmg_base_scale * dist_scale * scale_mul;
-        let dmg_char_w = 8.0 * dmg_scale;
-        let dmg_line_h = 8.0 * dmg_scale;
 
         let alpha = if elapsed_ratio < 0.6 {
             1.0
@@ -21037,11 +20785,7 @@ fn draw_hud(
             let bits = d.expire_at.to_bits();
             (((bits >> 8) & 0xff) as f32 / 255.0 - 0.5) * 30.0
         };
-        let tx = sx - (text.len() as f32 * dmg_char_w) * 0.5 + drift;
-        let ty = sy - dmg_line_h * 0.5;
-        // Ombre portée pour lisibilité sur ciel/terrain clair.
-        r.push_text(tx + 1.5, ty + 1.5, dmg_scale, [0.0, 0.0, 0.0, alpha * 0.6], &text);
-        r.push_text(tx, ty, dmg_scale, color, &text);
+        hud::centered(r, sx + drift, sy - 4.0 * dmg_scale, dmg_scale, color, 0.1, &text);
     }
 
     // Nameplates bots **retirés** (v0.9.5) — l'utilisateur ne veut aucun
@@ -21059,158 +20803,39 @@ fn draw_hud(
     // rester lisible sur un fond quelconque + s'aligner visuellement
     // avec le nouveau panneau stats.  Positionnée juste sous le
     // panneau stats.
-    let feed_y0 = stats_y + stats_h + 8.0;
-    for (i, ev) in kill_feed.iter().rev().enumerate() {
-        let remaining = (ev.expire_at - now).max(0.0);
-        let alpha = (remaining / 1.0).min(1.0); // fade sur la dernière seconde
-        let killer_label = ev.killer.label();
-        let victim_label = ev.victim.label();
-        let cause_tag = ev.cause.tag();
-        let line = format!("{killer_label}  [{cause_tag}]  {victim_label}");
-        let killer_col = actor_color(&ev.killer, alpha);
-        let line_w = line.len() as f32 * char_w;
-        let y = feed_y0 + (i as f32) * (LINE_H + 2.0);
-        // Ancré à droite du rect HUD safe (cf. `hud_safe_rect_x`) : sur
-        // ultra-wide 21:9/32:9 le kill-feed reste côté joueur au lieu
-        // d'être éjecté tout au bord physique de l'écran.
-        let pill_x = safe_x + safe_w - line_w - 20.0;
-        let pill_w = line_w + 16.0;
-        let pill_h = LINE_H + 2.0;
-        // Pilule de fond (anthracite, alpha modulée par fade).
-        r.push_rect(
-            pill_x,
-            y - 2.0,
-            pill_w,
-            pill_h,
-            [0.04, 0.05, 0.08, 0.65 * alpha],
-        );
-        // Liseré accent cyan à gauche — focal visuel discret.
-        r.push_rect(
-            pill_x,
-            y - 2.0,
-            2.0,
-            pill_h,
-            [0.15, 0.60, 0.85, 0.85 * alpha],
-        );
-        push_text_shadow(
+    // (Sous la mini-carte.)
+    let mut feed_y = 24.0 + MINIMAP_SIZE + 24.0;
+    for ev in kill_feed.iter().rev() {
+        let alpha = (ev.expire_at - now).clamp(0.0, 1.0);
+        let icon = match ev.cause {
+            KillCause::Weapon(weapon) => Some(Icon::weapon(weapon.slot())),
+            KillCause::Environment(_) => None,
+        };
+        feed_y += hud::kill_row(
             r,
-            pill_x + 8.0,
-            y,
-            HUD_SCALE,
-            killer_col,
-            &line,
+            right,
+            feed_y,
+            (&hud_ascii(ev.killer.label()), actor_color(&ev.killer, 1.0)),
+            (icon, ev.cause.tag()),
+            (&hud_ascii(ev.victim.label()), actor_color(&ev.victim, 1.0)),
+            alpha,
         );
     }
 
-    // ─── Ammo/Weapon panel bottom-right (moderne) ──────────────────
-    // Le panneau groupe nom d'arme (petit, au-dessus) + chiffre ammo
-    // géant en dessous, sur un fond anthracite liseré cyan — remplace
-    // les deux push_text isolés qui flottaient en l'air.  Le chiffre
-    // ammo reste l'info visuelle primaire (grand format 1.5× HUD),
-    // mais gagne en lisibilité par le châssis.
-    // Skip en spectateur — pas d'arme à afficher.
+    // ─── Arme en main ──────────────────────────────────────────────
+    // Au changement d'arme, le panneau plonge puis remonte (demi-sinus).
     if !is_spectator {
-    let weapon_text = weapon_name.to_uppercase();
-    let (ammo_text, ammo_color) = match ammo_current {
-        None => ("--".to_string(), COL_GRAY),
-        Some(n) if n <= 0 => (format!("{n}"), COL_RED),
-        Some(n) if n < 5 => {
-            let pulse = 0.5 + 0.5 * (now * std::f32::consts::TAU * 3.0).sin();
-            let col = [1.0, 0.3 + 0.4 * pulse, 0.3 + 0.3 * pulse, 1.0];
-            (format!("{n}"), col)
-        }
-        Some(n) => (format!("{n}"), COL_WHITE),
-    };
-    let big_scale = HUD_SCALE * 1.8;
-    let big_char = 8.0 * big_scale;
-    let panel_w = 200.0;
-    let panel_h = 80.0;
-    // Ancrage right-edge mais clampé sur la zone HUD safe 16:9 — sur
-    // 21:9 / 32:9 le panel reste visible du coin de l'œil au lieu
-    // d'être plaqué tout à droite de l'écran.
-    let (safe_x, safe_w) = hud_safe_rect_x(w, h);
-    let panel_x = safe_x + safe_w - panel_w - 8.0;
-    let base_panel_y = h - panel_h - 8.0;
-    // Animation swap d'arme : le panel plonge vers le bas puis remonte.
-    // `sin(t * PI)` atteint 1 au milieu et revient à 0 aux bornes — une
-    // demi-onde sinus donne une arrivée/départ sans saccade, comme un
-    // viewmodel qu'on baisse puis relève.  Alpha fade symétrique pour
-    // éviter un clignotement de rectangle quand le panel est bas.
-    let swap_elapsed = now - weapon_switch_at;
-    let (panel_y, panel_alpha) = if (0.0..WEAPON_SWITCH_ANIM_SEC).contains(&swap_elapsed) {
-        let t = (swap_elapsed / WEAPON_SWITCH_ANIM_SEC).clamp(0.0, 1.0);
-        let drop = (t * std::f32::consts::PI).sin() * WEAPON_SWITCH_DROP_PX;
-        // Fade : 1.0 aux bornes, 0.35 au creux — on garde un peu de
-        // lecture pour que l'œil accroche le chiffre d'ammo qui change.
-        let alpha = 1.0 - 0.65 * (t * std::f32::consts::PI).sin();
-        (base_panel_y + drop, alpha)
-    } else {
-        (base_panel_y, 1.0)
-    };
-    if panel_alpha > 0.99 {
-        push_panel(r, panel_x, panel_y, panel_w, panel_h);
-    } else {
-        // Variante transparente du panel pour animer sans recalculer les
-        // constantes COL_PANEL_*.  On multiplie juste l'alpha du fond.
-        let bg = [
-            COL_PANEL_BG[0],
-            COL_PANEL_BG[1],
-            COL_PANEL_BG[2],
-            COL_PANEL_BG[3] * panel_alpha,
-        ];
-        let edge = [
-            COL_PANEL_EDGE[0],
-            COL_PANEL_EDGE[1],
-            COL_PANEL_EDGE[2],
-            COL_PANEL_EDGE[3] * panel_alpha,
-        ];
-        let edge_dim = [
-            COL_PANEL_EDGE_DIM[0],
-            COL_PANEL_EDGE_DIM[1],
-            COL_PANEL_EDGE_DIM[2],
-            COL_PANEL_EDGE_DIM[3] * panel_alpha,
-        ];
-        r.push_rect(panel_x, panel_y, panel_w, panel_h, bg);
-        r.push_rect(panel_x, panel_y, panel_w, 2.0, edge);
-        r.push_rect(panel_x, panel_y + panel_h - 1.0, panel_w, 1.0, edge_dim);
+        let t = ((now - weapon_switch_at) / WEAPON_SWITCH_ANIM_SEC).clamp(0.0, 1.0);
+        let dip = (t * std::f32::consts::PI).sin();
+        hud::weapon(r, right, bottom, active_slot, weapon_name, ammo_current, now, (dip * WEAPON_SWITCH_DROP_PX, 1.0 - 0.65 * dip));
     }
-    // Nom de l'arme : petit, en haut à gauche du panneau, couleur accent.
-    let accent = [0.6, 0.85, 1.0, panel_alpha];
-    push_text_shadow(
-        r,
-        panel_x + 12.0,
-        panel_y + 8.0,
-        HUD_SCALE * 0.9,
-        accent,
-        &weapon_text,
-    );
-    // Chiffre ammo géant, aligné à droite.
-    let ammo_x = panel_x + panel_w - (ammo_text.len() as f32 * big_char) - 14.0;
-    let ammo_y = panel_y + panel_h - big_char - 4.0;
-    let ammo_color_a = [ammo_color[0], ammo_color[1], ammo_color[2], ammo_color[3] * panel_alpha];
-    push_text_shadow(r, ammo_x, ammo_y, big_scale, ammo_color_a, &ammo_text);
-    } // fin if !is_spectator (ammo panel)
 
     // Holdable slot : badge en bas-droite au-dessus de l'arme courante.
     // Deux lignes : libellé coloré (MEDKIT / TPORT) + hint gris [ENTER].
     // Masqué si aucun holdable — pas de réserve de place pour ne pas
     // parasiter un HUD déjà chargé.
     if let Some(kind) = held_item {
-        let label = kind.hud_label();
-        let hint = "[ENTER]";
-        let color = match kind {
-            HoldableKind::Medkit => [0.4, 1.0, 0.4, 1.0],
-            HoldableKind::Teleporter => [0.6, 0.4, 1.0, 1.0],
-        };
-        // Placé au-dessus du panneau ammo/weapon.  On reste discret —
-        // ce n'est pas l'info la plus fréquemment lue, juste un rappel
-        // « oui tu as un medkit prêt ».  Coordonnée absolue (le panneau
-        // ammo fait 80 px de haut, +8 de marge, +40 pour les 2 lignes).
-        let hold_y = h - 80.0 - 8.0 - LINE_H * 2.2;
-        let hold_x = w - (label.len() as f32 * char_w) - 16.0;
-        push_text_shadow(r, hold_x, hold_y, HUD_SCALE, color, label);
-        let hint_x = w - (hint.len() as f32 * char_w) - 16.0;
-        push_text_shadow(r, hint_x, hold_y + LINE_H, HUD_SCALE, COL_GRAY, hint);
+        hud::prompts(r, right - 110.0, bottom - 92.0 - 42.0, &format!("ENTER: {}", kind.hud_label()));
     }
 
     // Réticule de visée — profil par arme.  Le gap central (cross) ou
@@ -21234,13 +20859,7 @@ fn draw_hud(
 
     // Hit marker : 4 segments diagonaux autour du réticule (flash bref).
     if hit_marker {
-        let hm = [1.0, 0.3, 0.3, 1.0];
-        let sz = 4.0;
-        let off = 10.0;
-        r.push_rect(cx - off - sz, cy - off - 1.0, sz, 2.0, hm);
-        r.push_rect(cx + off, cy - off - 1.0, sz, 2.0, hm);
-        r.push_rect(cx - off - sz, cy + off - 1.0, sz, 2.0, hm);
-        r.push_rect(cx + off, cy + off - 1.0, sz, 2.0, hm);
+        hud::hit_cross(r, cx, cy, 9.0, 8.0, 2.4, hud::TEXT);
     }
 
     // Kill-marker X : grand X rouge vif autour du réticule quand la
@@ -21256,18 +20875,7 @@ fn draw_hud(
         // Easing : pop puissant au début, fade lent en fin → on garde
         // l'alpha visuel haut sur la 1ère moitié.
         let alpha = alpha.sqrt();
-        let col = [1.0, 0.18, 0.12, alpha];
-        let inner = 9.0_f32; // gap centre → début de la branche
-        let len = 16_i32; // longueur en pixels diagonaux
-        for k in 0..len {
-            let f = k as f32;
-            // Top-left → bottom-right diagonale (\)
-            r.push_rect(cx - inner - f, cy - inner - f, 2.0, 2.0, col);
-            r.push_rect(cx + inner + f, cy + inner + f, 2.0, 2.0, col);
-            // Top-right → bottom-left diagonale (/)
-            r.push_rect(cx + inner + f, cy - inner - f, 2.0, 2.0, col);
-            r.push_rect(cx - inner - f, cy + inner + f, 2.0, 2.0, col);
-        }
+        hud::hit_cross(r, cx, cy, 11.0, 17.0, 3.6, hud::fade(hud::RED, alpha));
     }
 
     // Combo counter : cumul de dégâts infligés sur la fenêtre récente.
@@ -21295,13 +20903,7 @@ fn draw_hud(
                 [1.0, 1.0, 1.0, alpha]
             };
             let text = format!("+{recent_dmg_total}");
-            let scale = 2.2;
-            let glyph_w = 8.0 * scale;
-            let text_w = text.len() as f32 * glyph_w;
-            let tx = cx - text_w * 0.5;
-            let ty = cy + 22.0;
-            r.push_text(tx + 2.0, ty + 2.0, scale, [0.0, 0.0, 0.0, 0.85 * alpha], &text);
-            r.push_text(tx, ty, scale, col, &text);
+            hud::centered(r, cx, cy + 34.0, 3.0, col, 0.1, &text);
         }
     }
 
@@ -21325,11 +20927,7 @@ fn draw_hud(
             // bord.  Les coins se chevauchent ; l'additif rouge-sur-rouge
             // les rend légèrement plus denses — effet voulu (les coins
             // sont des zones d'attention naturelle).
-            let thick = LOW_HEALTH_FRAME_THICK;
-            r.push_rect(0.0, 0.0, w, thick, col);          // haut
-            r.push_rect(0.0, h - thick, w, thick, col);    // bas
-            r.push_rect(0.0, 0.0, thick, h, col);          // gauche
-            r.push_rect(w - thick, 0.0, thick, h, col);    // droite
+            hud::frame_flash(r, w, h, LOW_HEALTH_FRAME_THICK * 4.0, col);
         }
     }
 
@@ -21357,57 +20955,8 @@ fn draw_hud(
             // Intensité par quadrant = max(0, dot avec la normale de ce
             // bord). Carré pour concentrer l'effet dans le bon quadrant
             // et ne pas allumer tous les bords à la fois.
-            let w_top = fwd.max(0.0).powi(2);
-            let w_bot = (-fwd).max(0.0).powi(2);
-            let w_rgt = rgt.max(0.0).powi(2);
-            let w_lft = (-rgt).max(0.0).powi(2);
-            let bar_thick = 14.0_f32;
-            let bar_len = (w.min(h) * 0.5).max(120.0);
-            let col = |alpha: f32| [1.0, 0.15, 0.15, alpha];
-            // Haut
-            if w_top > 1e-3 {
-                let a = (w_top * fade * 0.55).min(0.7);
-                r.push_rect(
-                    cx - bar_len * 0.5,
-                    0.0,
-                    bar_len,
-                    bar_thick,
-                    col(a),
-                );
-            }
-            // Bas
-            if w_bot > 1e-3 {
-                let a = (w_bot * fade * 0.55).min(0.7);
-                r.push_rect(
-                    cx - bar_len * 0.5,
-                    h - bar_thick,
-                    bar_len,
-                    bar_thick,
-                    col(a),
-                );
-            }
-            // Droite
-            if w_rgt > 1e-3 {
-                let a = (w_rgt * fade * 0.55).min(0.7);
-                r.push_rect(
-                    w - bar_thick,
-                    cy - bar_len * 0.5,
-                    bar_thick,
-                    bar_len,
-                    col(a),
-                );
-            }
-            // Gauche
-            if w_lft > 1e-3 {
-                let a = (w_lft * fade * 0.55).min(0.7);
-                r.push_rect(
-                    0.0,
-                    cy - bar_len * 0.5,
-                    bar_thick,
-                    bar_len,
-                    col(a),
-                );
-            }
+            let side = |v: f32| v.max(0.0).powi(2) * fade;
+            hud::edges(r, w, h, 90.0, hud::fade(hud::RED, 0.6), [side(fwd), side(rgt), side(-fwd), side(-rgt)]);
         }
 
         // Marqueur directionnel AUTOUR du crosshair — en plus du flash
@@ -21419,62 +20968,12 @@ fn draw_hud(
             let fwd = fwd2 / len2;
             let rgt = rgt2 / len2;
             let fade = (remaining / DAMAGE_DIR_SHOW_SEC).clamp(0.0, 1.0);
-            let radius = 70.0_f32;
-            // Screen-space : right = +x, forward = -y (haut).
-            let dx = rgt * radius;
-            let dy = -fwd * radius;
-            let mx = cx + dx;
-            let my = cy + dy;
-            // Tick principal : petit carré rouge 8×8.  Contour noir
-            // pour lisibilité sur fond clair.
-            let a = (fade * 0.9).min(1.0);
-            r.push_rect(mx - 5.0, my - 5.0, 10.0, 10.0, [0.0, 0.0, 0.0, 0.75 * a]);
-            r.push_rect(mx - 3.0, my - 3.0, 6.0, 6.0, [1.0, 0.2, 0.15, a]);
+            // Arc rouge autour du réticule, face à l'attaquant
+            // (écran : droite = +x, avant = -y).
+            let at = (-fwd).atan2(rgt);
+            r.ui().push_arc(cx, cy, 84.0, 12.0, at - 0.34, at + 0.34, [0.0, 0.0, 0.0, 0.45 * fade]);
+            r.ui().push_arc(cx, cy, 84.0, 7.0, at - 0.32, at + 0.32, hud::fade(hud::RED, fade));
         }
-    }
-
-    // **Radar bot dots retirés** (v0.9.5+) — l'utilisateur ne veut
-    // aucun indicateur de position des bots sur le HUD.  Les bots
-    // restent invisibles tant qu'ils ne sont pas en LOS direct, ce
-    // qui pousse au jeu d'écoute (pas/tirs) au lieu du wallhack
-    // visuel.
-    {
-        const RADAR_WORLD_RANGE: f32 = 2000.0;
-        let radar_size = 140.0_f32;
-        let radar_x = 8.0;
-        let radar_y = 90.0;
-        let cx_r = radar_x + radar_size * 0.5;
-        let cy_r = radar_y + radar_size * 0.5;
-        let scale = (radar_size * 0.5) / RADAR_WORLD_RANGE;
-        // Fond semi-opaque + liseré (cadre vide, pas de dots ennemis).
-        r.push_rect(radar_x, radar_y, radar_size, radar_size, [0.0, 0.0, 0.0, 0.55]);
-        let border = 2.0;
-        r.push_rect(radar_x, radar_y, radar_size, border, [0.7, 0.7, 0.8, 0.6]);
-        r.push_rect(
-            radar_x,
-            radar_y + radar_size - border,
-            radar_size,
-            border,
-            [0.7, 0.7, 0.8, 0.6],
-        );
-        r.push_rect(radar_x, radar_y, border, radar_size, [0.7, 0.7, 0.8, 0.6]);
-        r.push_rect(
-            radar_x + radar_size - border,
-            radar_y,
-            border,
-            radar_size,
-            [0.7, 0.7, 0.8, 0.6],
-        );
-        let basis = view_angles.to_vectors();
-        // On garde les variables consommées plus bas (drapeaux CTF /
-        // joueur) pour ne pas casser le reste du radar.
-        let _ = (basis, scale);
-        let _ = bots;
-        // Joueur : triangle-ish (3 rects concentriques) au centre, couleur
-        // verte — toujours "up".
-        r.push_rect(cx_r - 4.0, cy_r - 6.0, 8.0, 2.0, [0.2, 1.0, 0.2, 1.0]);
-        r.push_rect(cx_r - 3.0, cy_r - 4.0, 6.0, 2.0, [0.2, 1.0, 0.2, 1.0]);
-        r.push_rect(cx_r - 2.0, cy_r - 2.0, 4.0, 6.0, [0.2, 1.0, 0.2, 1.0]);
     }
 
     // Muzzle flash : rendu en billboard 3D à `tag_flash` du viewmodel —
@@ -21532,30 +21031,7 @@ fn draw_hud(
         } else {
             "[ LMB / RMB cycle players ]"
         };
-        let title_scale = HUD_SCALE * 1.6;
-        let title_char_w = 8.0 * title_scale;
-        let title_w = title.len() as f32 * title_char_w;
-        let title_x = (w - title_w) * 0.5;
-        let title_y = h * 0.06;
-        let panel_w = (title_w + 64.0).max(hint.len() as f32 * char_w + 32.0);
-        let panel_x = (w - panel_w) * 0.5;
-        r.push_rect(
-            panel_x,
-            title_y - 8.0,
-            panel_w,
-            title_scale * 8.0 + LINE_H + 18.0,
-            [0.05, 0.07, 0.10, 0.65],
-        );
-        push_text_shadow(r, title_x, title_y, title_scale, COL_YELLOW, title);
-        let hint_w = hint.len() as f32 * char_w;
-        let hint_x = (w - hint_w) * 0.5;
-        r.push_text(
-            hint_x,
-            title_y + title_scale * 8.0 + 4.0,
-            HUD_SCALE,
-            COL_GRAY,
-            hint,
-        );
+        hud::banner(r, w, h * 0.12, 4.6, hud::AMBER, title, hint);
     }
 
     // Bandeau central si le joueur est mort (respawn_remaining = Some(t)).
@@ -21574,51 +21050,13 @@ fn draw_hud(
         // Wash global : noir-rougeâtre, écrase la couleur du monde.
         r.push_rect(0.0, 0.0, w, h, [0.18, 0.02, 0.02, dim_alpha]);
         // Bordure plus opaque : effet "tunnel" périphérique.
-        let edge_thick = 60.0;
-        let edge_alpha = 0.55 * fade_in;
-        let edge = [0.45, 0.05, 0.05, edge_alpha];
-        r.push_rect(0.0, 0.0, w, edge_thick, edge);
-        r.push_rect(0.0, h - edge_thick, w, edge_thick, edge);
-        r.push_rect(0.0, edge_thick, edge_thick, h - 2.0 * edge_thick, edge);
-        r.push_rect(w - edge_thick, edge_thick, edge_thick, h - 2.0 * edge_thick, edge);
-
-        let msg = format!("YOU DIED — respawn in {remaining:.1}s");
-        let msg_w = msg.len() as f32 * char_w * 2.0;
-        let cx = (w - msg_w) * 0.5;
-        let cy = h * 0.5 - LINE_H;
-        // On étire le panneau quand il y a un sous-titre, pour englober
-        // les deux lignes plus le padding.
-        let has_cause = last_death_cause.is_some();
-        let panel_h = if has_cause {
-            LINE_H * 2.0 + 16.0 + LINE_H * 1.4
-        } else {
-            LINE_H * 2.0 + 16.0
-        };
-        r.push_rect(0.0, cy - 8.0, w, panel_h, [0.1, 0.0, 0.0, 0.6]);
-        r.push_text(cx, cy, HUD_SCALE * 2.0, COL_RED, &msg);
-        if let Some((killer, cause)) = last_death_cause {
-            let killer_label = killer.label();
-            let cause_label = cause.tag();
-            // "killed by <killer> (<cause>)" — cause entre parenthèses
-            // parce qu'elle peut être une arme OU un tag environnemental
-            // (LAVA, VOID…), et la forme parenthésée lit pareil dans les
-            // deux cas. Suicide : killer == Player (auto-frag au RL en
-            // splash sur soi-même), on montre "YOURSELF" à la place.
-            let pretty_killer = if matches!(killer, KillActor::Player) {
-                "yourself"
-            } else {
-                killer_label
-            };
-            let sub = format!("killed by {pretty_killer} ({cause_label})");
-            let sub_scale = HUD_SCALE * 1.1;
-            let sub_char_w = 8.0 * sub_scale;
-            let sub_w = sub.len() as f32 * sub_char_w;
-            let sub_x = (w - sub_w) * 0.5;
-            let sub_y = cy + LINE_H * 1.9;
-            // Couleur : gris-rouge atténué — présent mais sans voler la
-            // vedette au bandeau principal.
-            r.push_text(sub_x, sub_y, sub_scale, [1.0, 0.6, 0.5, 0.95], &sub);
-        }
+        hud::frame_flash(r, w, h, 260.0, [0.30, 0.01, 0.01, 0.75 * fade_in]);
+        let sub = last_death_cause.map_or(String::new(), |(killer, cause)| {
+            let who = if matches!(killer, KillActor::Player) { "YOURSELF".to_string() } else { hud_ascii(killer.label()).to_uppercase() };
+            format!("BY {who} ({})", cause.tag())
+        });
+        hud::banner(r, w, h * 0.38, 9.0, hud::RED, "ELIMINATED", &sub);
+        hud::centered(r, w * 0.5, h * 0.38 + 138.0, 2.4, hud::TEXT, 0.03, &format!("RESPAWN IN {remaining:.1}"));
     }
 
     // Scoreboard TAB — overlay centré listant joueur + bots avec leurs
@@ -21653,13 +21091,13 @@ fn draw_hud(
         );
     }
 
-    // Pendant l'intermission on force l'affichage pour geler le score final.
-    // (Sans autre joueur à lister — fin d'un match en zone — pas de tableau.)
-    if scoreboard_open || (match_winner.is_some() && (!bots.is_empty() || !remote_score_rows.is_empty())) {
+    // (Fin de partie : tableau posé plus bas, sous le titre.)
+    if scoreboard_open && match_winner.is_none() {
         draw_scoreboard(
             r,
             w,
             h,
+            0.0,
             frags,
             deaths,
             bots,
@@ -21680,7 +21118,7 @@ fn draw_hud(
             KillActor::Player => (
                 "VICTORY",
                 [0.30, 1.0, 0.45, 1.0],
-                "LAST ONE STANDING".to_string(),
+                if show_score { "MATCH WON" } else { "LAST ONE STANDING" }.to_string(),
             ),
             KillActor::Bot(name) => (
                 "DEFEAT",
@@ -21690,88 +21128,40 @@ fn draw_hud(
             KillActor::World => (
                 "DRAW",
                 [0.85, 0.85, 0.85, 1.0],
-                "WIPED BY THE STORM".to_string(),
+                if show_score { "TIED SCORE" } else { "NO SURVIVOR" }.to_string(),
             ),
         };
-        // Voile sombre + double liseré.
-        r.push_rect(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.65]);
-        r.push_rect(0.0, h * 0.12, w, 3.0, banner_col);
-        r.push_rect(0.0, h * 0.32, w, 3.0, banner_col);
-        let scale = HUD_SCALE * 4.0;
-        let big_char_w = 8.0 * scale;
-        let big_line_h = 8.0 * scale;
-        let l1_w = banner.len() as f32 * big_char_w;
-        let cy = h * 0.18;
-        // Big banner (VICTORY/DEFEAT/DRAW) en couleur du résultat.
-        push_text_shadow(r, (w - l1_w) * 0.5, cy, scale, banner_col, banner);
-        // Sous-titre nom vainqueur en blanc.
-        let sub_scale = HUD_SCALE * 2.0;
-        let sub_w = sub.len() as f32 * 8.0 * sub_scale;
-        push_text_shadow(
-            r,
-            (w - sub_w) * 0.5,
-            cy + big_line_h * 1.2,
-            sub_scale,
-            COL_WHITE,
-            &sub,
-        );
-        // **Match end stats panel** (v0.9.5++ #41) — K/D + accuracy +
-        // streak max sous le banner.  Donne au joueur un retour
-        // numérique sur sa partie quand le match se termine.
-        let kd = if deaths == 0 {
-            frags as f32
-        } else {
-            frags as f32 / deaths as f32
-        };
-        let acc = if total_shots > 0 {
-            (total_hits as f32 / total_shots as f32) * 100.0
-        } else {
-            0.0
-        };
-        let stats = [
-            format!("FRAGS    {:>4}", frags),
-            format!("DEATHS   {:>4}", deaths),
-            format!("K/D      {:>5.2}", kd),
-            format!("ACCURACY {:>5.1}%", acc),
-            format!("SHOTS    {:>4}", total_shots),
-            format!("HITS     {:>4}", total_hits),
-        ];
-        let stats_scale = HUD_SCALE * 1.5;
-        let stats_line_h = 8.0 * stats_scale + 6.0;
-        let stats_y0 = h * 0.42;
-        for (i, line) in stats.iter().enumerate() {
-            let line_w = line.len() as f32 * 8.0 * stats_scale;
-            let lx = (w - line_w) * 0.5;
-            let ly = stats_y0 + i as f32 * stats_line_h;
-            push_text_shadow(r, lx, ly, stats_scale, [0.85, 0.85, 0.92, 0.95], line);
+        r.push_rect(0.0, 0.0, w, h, hud::rgb(0x05080D, 0.78));
+        hud::frame_flash(r, w, h, 320.0, hud::fade(banner_col, 0.16));
+        hud::banner(r, w, h * 0.13, 13.0, banner_col, banner, &sub);
+        // Score final de tous, ou bilan chiffré s'il n'y a personne à lister
+        // (fin d'un match en zone).
+        let others = !bots.is_empty() || !remote_score_rows.is_empty();
+        if others {
+            draw_scoreboard(r, w, h, h * 0.35, frags, deaths, bots, remote_score_rows, local_team, total_shots, total_hits);
         }
-        // Hint return to menu — repoussé en bas pour ne pas chevaucher les stats.
-        let hint = "ESC  RETURN TO MENU";
-        let hint_scale = HUD_SCALE * 1.0;
-        let hint_w = hint.len() as f32 * 8.0 * hint_scale;
-        push_text_shadow(
-            r,
-            (w - hint_w) * 0.5,
-            h - 60.0,
-            hint_scale,
-            [0.7, 0.78, 0.88, 0.95],
-            hint,
-        );
+        let kd = frags as f32 / deaths.max(1) as f32;
+        let acc = if total_shots > 0 { total_hits as f32 / total_shots as f32 * 100.0 } else { 0.0 };
+        let rows = [
+            ("FRAGS", frags.to_string()),
+            ("DEATHS", deaths.to_string()),
+            ("KILLS PER DEATH", format!("{kd:.2}")),
+            ("ACCURACY", format!("{acc:.1}%")),
+            ("SHOTS HIT", format!("{total_hits} / {total_shots}")),
+        ]
+        .map(|(label, value)| (label.to_string(), value, hud::MUTED));
+        let table_w = 430.0;
+        if !others {
+            hud::table(r, (w - table_w) * 0.5, h * 0.35, table_w, &rows);
+        }
+        // (Match en zone : invite complète posée avec le classement.)
+        if show_score {
+            hud::prompts(r, w * 0.5, h - 64.0, "ESC: RETURN TO MENU");
+        }
     }
 
     if console.is_open() {
         draw_console(r, console, w, h);
-    } else {
-        // Discret rappel "appuyez sur ` pour la console" — ombre portée
-        // pour rester lisible par-dessus le watermark ou une carte claire.
-        push_text_shadow(
-            r,
-            8.0,
-            h - LINE_H - 8.0,
-            HUD_SCALE * 0.85,
-            COL_GRAY,
-            "press ` to open console",
-        );
     }
 
     // Médailles Q3 — popups dans le tiers supérieur central.  Chaque
@@ -21782,12 +21172,10 @@ fn draw_hud(
     //
     // Dessiné en dernier pour passer devant tout le reste du HUD.
     if !active_medals.is_empty() {
-        let medal_scale = HUD_SCALE * 2.5;
-        let medal_char = 8.0 * medal_scale;
-        let line_h = 10.0 * medal_scale + 4.0;
+        let medal_scale = 5.0;
+        let line_h = 52.0;
         // Plus la médaille est récente, plus elle est basse à l'écran.
-        // `base_y` = ligne du dernier popup (≈ 20 % de la hauteur).
-        let base_y = h * 0.20;
+        let base_y = h * 0.22;
         for (idx, m) in active_medals.iter().enumerate() {
             let age = (now - m.spawn_time).max(0.0);
             let life = (m.expire_at - m.spawn_time).max(1e-3);
@@ -21802,111 +21190,27 @@ fn draw_hud(
             let label = m.kind.label();
             let mut col = m.kind.color();
             col[3] *= alpha;
-            let text_w = label.len() as f32 * medal_char;
             // Les popups plus anciens remontent : `idx` croissant = plus
             // récent, donc on soustrait `(len-1-idx) * line_h` depuis le bas.
             let row_from_bottom = active_medals.len() - 1 - idx;
             let y = base_y - (row_from_bottom as f32) * line_h;
-            r.push_text(w * 0.5 - text_w * 0.5, y, medal_scale, col, label);
+            hud::centered(r, w * 0.5, y, medal_scale, col, 0.14, label);
         }
     }
 
-    // Watermark logo "Q3 RUST" en bas-gauche : branding discret, alpha
-    // bas pour ne pas entrer en compétition avec les chiffres du HUD.
-    // Scale calibré pour faire ~110 px de large à 1080p.
-    {
-        let wm_scale = (w / 1920.0).clamp(0.7, 1.5) * 0.22;
-        let wm_x = 8.0;
-        let wm_y = h - 8.0 - 8.0 * (8.0 * wm_scale);
-        crate::logo::draw_watermark(r, wm_x, wm_y, wm_scale);
-    }
-
-    // ─── Speedometer (Defrag / CPM style) ──────────────────────────
-    // Vitesse horizontale en UPS (units per second) centrée bas.
-    // Fade sous 50 u/s pour ne pas polluer le HUD à l'arrêt.  Échelle
-    // couleur : blanc < 320, jaune 320..500, orange 500..700, rouge
-    // > 700 (avec pulse).  Seuils calés sur VQ3 : 320 = sprint, 500 =
-    // strafe confirmé, 700+ = rocket-jump compétitif.
-    if player_speed_ups > 50.0 {
-        let ups = player_speed_ups.round() as i32;
-        let (color, fade_in) = if ups < 320 {
-            ([1.0, 1.0, 1.0], (player_speed_ups - 50.0) / 270.0)
-        } else if ups < 500 {
-            ([1.0, 0.95, 0.35], 1.0)
-        } else if ups < 700 {
-            ([1.0, 0.65, 0.20], 1.0)
-        } else {
-            let pulse = 0.5 + 0.5 * (now * std::f32::consts::TAU * 2.5).sin();
-            ([1.0, 0.25 + 0.10 * pulse, 0.25], 1.0)
-        };
-        let fade = fade_in.clamp(0.0, 1.0);
-        let text = format!("{ups} UPS");
-        let scale = 2.4;
-        let glyph_w = 8.0 * scale;
-        let text_w = text.len() as f32 * glyph_w;
-        let x = (w - text_w) * 0.5;
-        let y = h * 0.84;
-        r.push_text(x + 1.0, y + 1.0, scale, [0.0, 0.0, 0.0, 0.75 * fade], &text);
-        r.push_text(x, y, scale, [color[0], color[1], color[2], fade], &text);
-    }
-
-    // ─── Bande d'inventaire d'armes ────────────────────────────────
-    // 9 slots 1..=9 en bas-centre, au-dessus du speedometer.  Chaque
-    // slot = un petit rect avec le chiffre de raccourci et un label
-    // court (« MG », « SG », « RL »…).  États visuels :
-    //   - Arme possédée + ammo > 0 : texte blanc, rect gris foncé.
-    //   - Arme possédée mais vide : texte rouge, rect rouge foncé.
-    //   - Arme non possédée       : texte gris, rect quasi transparent.
-    //   - Arme active             : cadre jaune autour du slot.
-    // Placé à `y = h * 0.895` (sous le speedometer qui est à 0.84),
-    // largeur totale ~450px calée pour rester lisible en 1080p.
-    {
-        const SLOT_LABELS: [&str; 9] = [
-            "GNT", "MG", "SG", "GL", "RL", "LG", "RG", "PG", "BFG",
-        ];
-        let slot_w = 44.0;
-        let slot_h = 28.0;
-        let gap = 4.0;
-        let total_w = 9.0 * slot_w + 8.0 * gap;
-        let start_x = (w - total_w) * 0.5;
-        let y = h * 0.895;
-        for (i, label) in SLOT_LABELS.iter().enumerate() {
-            let slot = (i + 1) as u8; // slots Q3 sont 1..=9
-            let owned = (weapons_owned & (1u32 << slot)) != 0;
-            let ammo = ammo_per_slot[slot as usize];
-            let has_ammo = ammo > 0 || slot == WeaponId::Gauntlet.slot();
-            let is_active = slot == active_slot;
-            let x = start_x + (i as f32) * (slot_w + gap);
-            let (bg, fg) = match (owned, has_ammo) {
-                (true, true) => ([0.12, 0.12, 0.14, 0.70], [1.0, 1.0, 1.0, 0.95]),
-                (true, false) => ([0.35, 0.08, 0.08, 0.65], [1.0, 0.45, 0.45, 0.95]),
-                (false, _) => ([0.06, 0.06, 0.07, 0.35], [0.45, 0.45, 0.48, 0.75]),
+    // ─── Armes possédées et vitesse ────────────────────────────────
+    if !is_spectator && match_winner.is_none() {
+        hud::weapon_strip(r, w * 0.5, bottom, weapons_owned, &ammo_per_slot, active_slot);
+        // Vitesse horizontale (strafe-jump), masquée à l'arrêt.
+        if player_speed_ups > 50.0 {
+            let color = match player_speed_ups as i32 {
+                0..=319 => hud::MUTED,
+                320..=499 => hud::AMBER,
+                500..=699 => hud::ORANGE,
+                _ => hud::RED,
             };
-            r.push_rect(x, y, slot_w, slot_h, bg);
-            if is_active {
-                // Cadre jaune 2px.  On empile 4 rects plutôt que de
-                // tirer une stroke — le pipeline HUD ne gère que des
-                // quads pleins.
-                let t = 2.0;
-                let c = [1.0, 0.85, 0.25, 1.0];
-                r.push_rect(x, y, slot_w, t, c);               // haut
-                r.push_rect(x, y + slot_h - t, slot_w, t, c);  // bas
-                r.push_rect(x, y, t, slot_h, c);               // gauche
-                r.push_rect(x + slot_w - t, y, t, slot_h, c);  // droite
-            }
-            // Chiffre de raccourci en haut-gauche.
-            let num = format!("{slot}");
-            r.push_text(x + 3.0, y + 2.0, 1.2, fg, &num);
-            // Label court centré sur le slot.
-            let lbl_scale = if label.len() <= 2 { 1.4 } else { 1.0 };
-            let lbl_w = label.len() as f32 * 8.0 * lbl_scale;
-            r.push_text(
-                x + (slot_w - lbl_w) * 0.5,
-                y + slot_h - 8.0 * lbl_scale - 3.0,
-                lbl_scale,
-                fg,
-                label,
-            );
+            let fade = ((player_speed_ups - 50.0) / 270.0).clamp(0.0, 1.0);
+            hud::centered(r, w * 0.5, bottom - 88.0, 2.2, hud::fade(color, fade), 0.05, &format!("{player_speed_ups:.0} UPS"));
         }
     }
 
@@ -21948,15 +21252,8 @@ fn draw_hud(
             let hz = 3.0 + prox * 3.0;
             let pulse = 0.5 + 0.5 * (now * std::f32::consts::TAU * hz).sin();
             let alpha = (0.45 + 0.35 * prox) * (0.55 + 0.45 * pulse);
-            let text = "! REAR !";
-            let scale = 1.6 + prox * 0.4;
-            let glyph_w = 8.0 * scale;
-            let text_w = text.len() as f32 * glyph_w;
-            // Placé juste au-dessus de la bande d'inventaire.
-            let by = h * 0.895 - 8.0 * scale - 10.0;
-            let bx = (w - text_w) * 0.5;
-            r.push_text(bx + 2.0, by + 2.0, scale, [0.0, 0.0, 0.0, alpha * 0.85], text);
-            r.push_text(bx, by, scale, [1.0, 0.25, 0.20, alpha], text);
+            r.ui().push_arc(w * 0.5, h * 0.5, 104.0, 5.0, 1.2, 1.94, hud::fade(hud::RED, alpha));
+            hud::centered(r, w * 0.5, h * 0.5 + 116.0, 2.2, hud::fade(hud::RED, alpha), 0.08, "REAR");
         }
     }
 
@@ -21964,27 +21261,14 @@ fn draw_hud(
     // Petit badge persistant quand le joueur a ≥ 3 kills sans mourir.
     // Complément au toast éphémère (palier) : l'état reste visible.
     if player_streak >= 3 {
-        let text = format!("x{player_streak}");
-        let scale = 2.8;
-        let glyph_w = 8.0 * scale;
-        let glyph_h = 8.0 * scale;
-        let pad = 6.0;
-        let text_w = text.len() as f32 * glyph_w;
-        let box_w = text_w + pad * 2.0;
-        let box_h = glyph_h + pad * 2.0;
-        let (bg, fg) = match player_streak {
-            3..=4 => ([1.0, 0.85, 0.25, 0.25], [1.0, 0.95, 0.55, 1.0]),
-            5..=6 => ([1.0, 0.55, 0.15, 0.30], [1.0, 0.80, 0.35, 1.0]),
-            7..=9 => ([1.0, 0.30, 0.20, 0.35], [1.0, 0.55, 0.35, 1.0]),
-            10..=14 => ([0.9, 0.2, 0.9, 0.35], [1.0, 0.65, 1.0, 1.0]),
-            15..=19 => ([1.0, 0.95, 0.35, 0.40], [1.0, 1.0, 0.65, 1.0]),
-            _ => ([1.0, 0.4, 1.0, 0.45], [1.0, 0.7, 1.0, 1.0]),
+        let color = match player_streak {
+            3..=4 => hud::AMBER,
+            5..=9 => hud::ORANGE,
+            _ => hud::RED,
         };
-        let bx = 14.0;
-        let by = h - 180.0 - box_h;
-        r.push_rect(bx, by, box_w, box_h, bg);
-        r.push_text(bx + pad + 1.0, by + pad + 1.0, scale, [0.0, 0.0, 0.0, 0.85], &text);
-        r.push_text(bx + pad, by + pad, scale, fg, &text);
+        let text = format!("STREAK  X{player_streak}");
+        let width = r.ui().label_width(2.1, &text) + 53.0;
+        hud::chips(r, left + width * 0.5, bottom - 92.0 - 46.0, &[(Some(Icon::Skull), text, color)]);
     }
 }
 
@@ -21996,6 +21280,7 @@ fn draw_scoreboard(
     r: &mut Renderer,
     w: f32,
     h: f32,
+    top: f32,
     player_frags: u32,
     player_deaths: u32,
     bots: &[BotDriver],
@@ -22074,191 +21359,72 @@ fn draw_scoreboard(
         rows.sort_by(|a, b| b.frags.cmp(&a.frags).then(a.deaths.cmp(&b.deaths)));
     }
 
-    // Géométrie : on taille le panneau au contenu. Largeur = max(nom) + 2
-    // colonnes FRAGS/DEATHS + padding. Le tout centré.
-    let char_w = 8.0 * HUD_SCALE;
-    let header = "NAME";
-    let max_name_len = rows
-        .iter()
-        .map(|r| r.name.len())
-        .max()
-        .unwrap_or(0)
-        .max(header.len())
-        .max(10); // plancher pour éviter un panneau ridicule à 1 bot
-    let name_col_w = (max_name_len as f32 + 2.0) * char_w;
-    let num_col_w = 9.0 * char_w; // largeur d'une colonne chiffrée
-    let skill_col_w = 7.0 * char_w; // "SKILL" + "III." etc.
-    let panel_w = name_col_w + num_col_w * 2.0 + skill_col_w + 32.0;
-    let title_h = LINE_H * 2.0;
-    let row_h = LINE_H;
-    // +1.0 pour l'en-tête, +1.5 pour laisser respirer la ligne stats finale.
-    // En TDM on ajoute une ligne pour les totaux par équipe (calcul réel
-    // plus bas, on majore ici à +1 ligne pour pré-allouer la hauteur).
-    let tdm_reserve = if rows.iter().any(|r| r.team != q3_net::team::FREE) {
-        1.0
-    } else {
-        0.0
-    };
-    let panel_h = title_h + row_h * (rows.len() as f32 + 1.0 + 1.5 + tdm_reserve) + 24.0;
-    let panel_x = (w - panel_w) * 0.5;
-    let panel_y = (h - panel_h) * 0.5;
-
-    // Fond moderne : voile noir derrière pour isoler du monde, puis
-    // panneau anthracite + liseré accent cyan.  Deux niveaux pour que
-    // le scoreboard « sorte » de l'arrière-plan même sur une map
-    // lumineuse.
-    r.push_rect(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.30]);
-    push_panel(r, panel_x, panel_y, panel_w, panel_h);
-
-    // Titre centré, double ombre portée.
-    let title = "SCOREBOARD";
-    let title_scale = HUD_SCALE * 1.5;
-    let title_char_w = 8.0 * title_scale;
-    let title_x = panel_x + (panel_w - title.len() as f32 * title_char_w) * 0.5;
-    push_text_shadow(r, title_x, panel_y + 8.0, title_scale, COL_YELLOW, title);
-
-    // En-têtes de colonnes.
-    let col_name_x = panel_x + 16.0;
-    let col_frags_x = col_name_x + name_col_w;
-    let col_deaths_x = col_frags_x + num_col_w;
-    let col_skill_x = col_deaths_x + num_col_w;
-    let header_y = panel_y + title_h + 8.0;
-    push_text_shadow(r, col_name_x, header_y, HUD_SCALE, COL_GRAY, "NAME");
-    push_text_shadow(r, col_frags_x, header_y, HUD_SCALE, COL_GRAY, "FRAGS");
-    push_text_shadow(r, col_deaths_x, header_y, HUD_SCALE, COL_GRAY, "DEATHS");
-    push_text_shadow(r, col_skill_x, header_y, HUD_SCALE, COL_GRAY, "SKILL");
-    // Séparateur fin sous les en-têtes.
-    r.push_rect(
-        panel_x + 12.0,
-        header_y + LINE_H * 0.9,
-        panel_w - 24.0,
-        1.0,
-        COL_PANEL_EDGE_DIM,
-    );
-
-    // Couleurs équipes (alignées sur le tinting du modèle 3D).
-    const COL_TEAM_RED: [f32; 4] = [1.00, 0.45, 0.45, 1.0];
-    const COL_TEAM_BLUE: [f32; 4] = [0.50, 0.70, 1.00, 1.0];
-
-    // Lignes de données. Joueur en jaune avec surlignage discret, bots
-    // en blanc.  Zébrage alternatif léger pour suivre la ligne à l'œil.
-    // En TDM : rangée colorée selon team (rouge/bleu) qui prime sur le
-    // jaune joueur — l'œil cherche d'abord son équipe.
-    let mut prev_team: Option<u8> = None;
-    for (i, row) in rows.iter().enumerate() {
-        let y = header_y + row_h * (i as f32 + 1.0);
-        // Bandeau de séparation entre équipes en TDM. Discret — juste
-        // une fine ligne dans la couleur de l'équipe nouvelle.
-        if is_tdm && prev_team != Some(row.team) && i > 0 {
-            r.push_rect(
-                panel_x + 12.0,
-                y - 3.0,
-                panel_w - 24.0,
-                1.0,
-                COL_PANEL_EDGE_DIM,
-            );
-        }
-        prev_team = Some(row.team);
-        // Fond surligné pour la ligne joueur.
-        if row.is_player {
-            r.push_rect(
-                panel_x + 8.0,
-                y - 2.0,
-                panel_w - 16.0,
-                row_h,
-                [0.45, 0.32, 0.08, 0.35],
-            );
-        } else if i % 2 == 1 {
-            r.push_rect(
-                panel_x + 8.0,
-                y - 2.0,
-                panel_w - 16.0,
-                row_h,
-                [0.10, 0.12, 0.18, 0.35],
-            );
-        }
-        // Couleur du texte : team d'abord en TDM, sinon jaune joueur, sinon blanc.
-        let col = if is_tdm {
-            match row.team {
-                q3_net::team::RED => COL_TEAM_RED,
-                q3_net::team::BLUE => COL_TEAM_BLUE,
-                _ => if row.is_player { COL_YELLOW } else { COL_WHITE },
-            }
-        } else if row.is_player {
-            COL_YELLOW
+    // Géométrie : au-delà de ce que l'écran peut montrer, on coupe la
+    // liste (île entière : 99 joueurs) en gardant toujours le joueur.
+    let (row_h, panel_w) = (32.0, 760.0_f32.min(w - 40.0));
+    let room = (((h * 0.84) - 190.0) / row_h) as usize;
+    let total = rows.len();
+    let mut shown: Vec<(usize, &Row)> = rows.iter().enumerate().collect();
+    if total > room {
+        let me = rows.iter().position(|r| r.is_player).unwrap_or(0);
+        shown.retain(|(i, _)| *i < room - 1 || *i == me);
+        shown.truncate(room);
+    }
+    let panel_h = 150.0 + shown.len() as f32 * row_h + if is_tdm { 40.0 } else { 0.0 };
+    // Centré, mais sous `top` (titre de fin de partie) tant qu'il y a la place.
+    let lowest = (h - panel_h - 90.0).max(20.0);
+    let (x, y) = ((w - panel_w) * 0.5, ((h - panel_h) * 0.5).max(top.min(lowest)));
+    r.push_rect(0.0, 0.0, w, h, hud::rgb(0x05080D, 0.45));
+    hud::plate(r, x, y, panel_w, panel_h, 1.0);
+    r.ui().push_label(x + 28.0, y + 22.0, 4.6, hud::TEXT, 0.12, "SCOREBOARD");
+    hud::right_aligned(r, x + panel_w - 28.0, y + 33.0, 2.1, hud::MUTED, 0.0, &format!("{total} PLAYERS"));
+    // Colonnes alignées à droite sur ces abscisses.
+    let (frags_x, deaths_x, skill_x) = (x + panel_w - 290.0, x + panel_w - 160.0, x + panel_w - 32.0);
+    let head_y = y + 76.0;
+    r.ui().push_label(x + 74.0, head_y, 1.8, hud::MUTED, 0.0, "NAME");
+    for (at, name) in [(frags_x, "FRAGS"), (deaths_x, "DEATHS"), (skill_x, "SKILL")] {
+        hud::right_aligned(r, at, head_y, 1.8, hud::MUTED, 0.0, name);
+    }
+    let (team_red, team_blue) = (hud::rgb(0xFF7A70, 1.0), hud::rgb(0x7FB0FF, 1.0));
+    for (line, (rank, row)) in shown.iter().enumerate() {
+        let ty = head_y + 24.0 + line as f32 * row_h;
+        let (bg, color) = if row.is_player {
+            (hud::rgb(0xB9560F, 0.55), hud::AMBER)
         } else {
-            COL_WHITE
+            (hud::rgb(0x8FB4DC, if line % 2 == 1 { 0.07 } else { 0.02 }), hud::TEXT)
         };
-        push_text_shadow(r, col_name_x, y, HUD_SCALE, col, &row.name);
-        let frags_s = format!("{}", row.frags);
-        let deaths_s = format!("{}", row.deaths);
-        push_text_shadow(r, col_frags_x, y, HUD_SCALE, col, &frags_s);
-        push_text_shadow(r, col_deaths_x, y, HUD_SCALE, col, &deaths_s);
-        // Colonne SKILL : chiffres romains pour distinguer du bruit des
-        // autres colonnes numériques.  Joueur humain → tiret.
-        let skill_s = match row.skill {
-            None => "--".to_string(),
-            Some(1) => "I".to_string(),
-            Some(2) => "II".to_string(),
-            Some(3) => "III".to_string(),
-            Some(4) => "IV".to_string(),
-            Some(5) => "V".to_string(),
-            Some(n) => format!("{n}"),
+        let color = match row.team {
+            q3_net::team::RED if is_tdm => team_red,
+            q3_net::team::BLUE if is_tdm => team_blue,
+            _ => color,
         };
-        push_text_shadow(r, col_skill_x, y, HUD_SCALE, col, &skill_s);
-    }
-
-    // En TDM : ligne récap totaux par équipe juste sous le tableau.
-    // Format : "RED  N    BLUE  M". Aide à voir d'un coup d'œil
-    // qui mène le match sans additionner mentalement.
-    let mut tdm_extra_lines = 0.0_f32;
-    if is_tdm {
-        let (mut red_f, mut blue_f) = (0u32, 0u32);
-        for row in &rows {
-            match row.team {
-                q3_net::team::RED => red_f += row.frags,
-                q3_net::team::BLUE => blue_f += row.frags,
-                _ => {}
-            }
+        r.ui().push_panel(x + 18.0, ty, panel_w - 36.0, row_h - 3.0, &Panel::flat(7.0, bg));
+        let ly = ty + 6.0;
+        hud::right_aligned(r, x + 58.0, ly, 2.1, hud::MUTED, 0.0, &(rank + 1).to_string());
+        r.ui().push_label(x + 74.0, ly, 2.2, color, 0.05, &hud_ascii(&row.name));
+        hud::right_aligned(r, frags_x, ly, 2.2, color, 0.08, &row.frags.to_string());
+        hud::right_aligned(r, deaths_x, ly, 2.2, hud::MUTED, 0.0, &row.deaths.to_string());
+        // Niveau du bot en crans ; rien pour un humain.
+        for k in 0..row.skill.unwrap_or(0).clamp(0, 5) {
+            r.ui().push_panel(skill_x - 8.0 - k as f32 * 12.0, ly + 2.0, 8.0, 13.0, &Panel::flat(2.5, hud::ORANGE));
         }
-        let team_y = header_y + row_h * (rows.len() as f32 + 1.0) + 6.0;
-        let red_label = format!("RED  {red_f}");
-        let blue_label = format!("BLUE  {blue_f}");
-        let red_w = red_label.len() as f32 * char_w;
-        let blue_w = blue_label.len() as f32 * char_w;
-        let total_w = red_w + 4.0 * char_w + blue_w;
-        let team_x = panel_x + (panel_w - total_w) * 0.5;
-        push_text_shadow(r, team_x, team_y, HUD_SCALE, COL_TEAM_RED, &red_label);
-        push_text_shadow(
-            r,
-            team_x + red_w + 4.0 * char_w,
-            team_y,
-            HUD_SCALE,
-            COL_TEAM_BLUE,
-            &blue_label,
-        );
-        tdm_extra_lines = 1.0;
     }
-
-    // Ligne stats joueur sous le tableau : accuracy + total shots.
-    // Affichée en gris discret en bas du panneau pour ne pas parasiter
-    // les colonnes principales.
-    let stats_y = header_y + row_h * (rows.len() as f32 + 1.5 + tdm_extra_lines);
-    let acc_pct = if total_shots > 0 {
-        (total_hits as f32 / total_shots as f32 * 100.0).round() as i32
-    } else {
-        0
-    };
-    let stats_line = format!("YOU — ACC: {acc_pct}%   ({total_hits}/{total_shots})");
-    let stats_w = stats_line.len() as f32 * char_w;
-    let stats_x = panel_x + (panel_w - stats_w) * 0.5;
-    r.push_text(stats_x, stats_y, HUD_SCALE, COL_GRAY, &stats_line);
+    let mut foot = head_y + 36.0 + shown.len() as f32 * row_h;
+    if is_tdm {
+        let sum = |team: u8| rows.iter().filter(|r| r.team == team).map(|r| r.frags).sum::<u32>();
+        hud::centered(r, w * 0.5 - 90.0, foot, 2.6, team_red, 0.08, &format!("RED {}", sum(q3_net::team::RED)));
+        hud::centered(r, w * 0.5 + 90.0, foot, 2.6, team_blue, 0.08, &format!("BLUE {}", sum(q3_net::team::BLUE)));
+        foot += 40.0;
+    }
+    let accuracy = if total_shots > 0 { total_hits as f32 / total_shots as f32 * 100.0 } else { 0.0 };
+    hud::centered(r, w * 0.5, foot, 1.9, hud::MUTED, 0.0, &format!("ACCURACY {accuracy:.0}%   {total_hits} HITS OF {total_shots} SHOTS"));
 }
 
 fn draw_console(r: &mut Renderer, console: &Console, w: f32, h: f32) {
     let con_h = (h * 0.55).max(160.0);
-    r.push_rect(0.0, 0.0, w, con_h, COL_CONSOLE_BG);
-    r.push_rect(0.0, con_h - 2.0, w, 2.0, COL_CONSOLE_BORDER);
+    let (top, low) = (hud::rgb(0x0A0F17, 0.97), hud::rgb(0x141D2A, 0.94));
+    r.ui().push_quad([[0.0, 0.0], [w, 0.0], [w, con_h], [0.0, con_h]], [top, top, low, low]);
+    r.push_rect(0.0, con_h - 2.0, w, 2.0, hud::ORANGE);
 
     // Nombre de lignes affichables au-dessus du prompt.
     let usable = con_h - (LINE_H + 16.0);
@@ -22283,6 +21449,21 @@ fn draw_console(r: &mut Renderer, console: &Console, w: f32, h: f32) {
 /// Lit un entier depuis `entity.extra` (clé-valeur brut du BSP). Retourne
 /// `None` si la clé est absente ou non parseable. Utilisé pour `dmg`,
 /// `spawnflags`, et autres champs facultatifs des triggers.
+/// Munitions données par l'arme de l'emplacement `slot` (serveur réseau).
+pub(crate) fn weapon_starting_ammo(slot: u8) -> i16 {
+    WeaponId::ALL.into_iter().find(|w| w.slot() == slot).map_or(0, |w| w.params().starting_ammo as i16)
+}
+
+/// Étiquette du kill-feed pour une mort causée par le décor.
+fn world_kill_label(cause: u8) -> &'static str {
+    match cause {
+        q3_net::world_kill::VOID => "VOID",
+        q3_net::world_kill::LAVA => "LAVA",
+        q3_net::world_kill::HURT => "HURT",
+        _ => "WORLD",
+    }
+}
+
 fn extra_i32(ent: &q3_game::Entity, key: &str) -> Option<i32> {
     ent.extra
         .iter()
@@ -22529,6 +21710,8 @@ struct BotTickOut {
     /// tick (App::maybe_bot_chat ne peut pas être appelé depuis ici
     /// car tick_bots ne tient pas `&mut self`).
     chatter_events: Vec<(usize, ChatTrigger)>,
+    /// Tirs d'un bot sur un autre : `(tireur, victime, dégâts, arme)`.
+    bot_hits: Vec<(usize, usize, i32, WeaponId)>,
 }
 
 /// Profil de tir hitscan bot : détermine quelle arme est utilisée selon
@@ -22734,7 +21917,39 @@ fn tick_bots(
         wall_marks: Vec::new(),
         rail_beams: Vec::new(),
         chatter_events: Vec::new(),
+        bot_hits: Vec::new(),
     };
+
+    // **Chacun pour soi** : tous ceux qu'un bot peut viser, joueur compris
+    // (`who` = `None`). Avant, tous les bots s'acharnaient sur le joueur.
+    struct Foe {
+        who: Option<usize>,
+        origin: Vec3,
+        eye: Vec3,
+        velocity: Vec3,
+        invisible: bool,
+    }
+    let mut foes: Vec<Foe> = bots
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.health.is_dead() && b.invul_until <= now)
+        .map(|(i, b)| Foe {
+            who: Some(i),
+            origin: b.body.origin,
+            eye: b.body.origin + Vec3::Z * BOT_EYE_HEIGHT,
+            velocity: b.body.velocity,
+            invisible: false,
+        })
+        .collect();
+    if player_alive {
+        foes.push(Foe {
+            who: None,
+            origin: player_origin,
+            eye: player_eye,
+            velocity: player_velocity,
+            invisible: player_invisible,
+        });
+    }
 
     for (idx, d) in bots.iter_mut().enumerate() {
         // **Yaw turn detection** (v0.9.5++) — si le bot pivote rapidement
@@ -22892,26 +22107,44 @@ fn tick_bots(
         // quasi-invisible dans les portées utiles d'un AK hitscan. En
         // combat déjà engagé (l'agro 360° ci-dessous), l'effet est le
         // même — le bot perd contact dès qu'il dépasse la zone proche.
-        let sight_range = if player_invisible {
-            BOT_SIGHT_RANGE * BOT_SIGHT_INVIS_FACTOR
-        } else {
-            BOT_SIGHT_RANGE
-        };
         let bot_eye = d.body.origin + Vec3::Z * BOT_EYE_HEIGHT;
+        let fwd = d.body.view_angles.to_vectors().forward;
+        let locked = d.bot.target_enemy;
+        // Adversaires à portée et dans le champ de vision, du plus proche au
+        // plus loin. Celui déjà engagé compte pour deux fois plus proche :
+        // sans cela un bot changerait de cible à chaque pas.
+        let mut near: Vec<(f32, &Foe)> = foes
+            .iter()
+            .filter(|f| f.who != Some(idx))
+            .filter_map(|f| {
+                let range = if f.invisible {
+                    BOT_SIGHT_RANGE * BOT_SIGHT_INVIS_FACTOR
+                } else {
+                    BOT_SIGHT_RANGE
+                };
+                let to = f.eye - bot_eye;
+                let dist = to.length();
+                // En combat on est tolérant (la tête suit la cible) : 360°.
+                let in_fov = d.last_saw_player_at.is_some() || fwd.dot(to) >= BOT_FOV_COS * dist;
+                if !(1.0..range).contains(&dist) || !in_fov {
+                    return None;
+                }
+                let engaged = locked.is_some_and(|t| (t - f.eye).length() < 120.0);
+                Some((if engaged { dist * 0.5 } else { dist }, f))
+            })
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let foe = near.iter().map(|n| n.1).find(|f| {
+            world.collision.trace_ray(bot_eye, f.eye, Contents::MASK_SHOT).fraction >= 0.999
+        });
+        // Plus bas, « player » désigne l'adversaire choisi, joueur ou bot.
+        let visible = foe.is_some();
+        let (victim, player_origin, player_eye, player_velocity) = foe
+            .map_or((None, player_origin, player_eye, player_velocity), |f| {
+                (f.who, f.origin, f.eye, f.velocity)
+            });
         let to_player = player_eye - bot_eye;
-        let dist = to_player.length();
-        let mut visible = false;
-        if player_alive && dist < sight_range && dist > 1.0 {
-            let fwd = d.body.view_angles.to_vectors().forward;
-            let to_norm = to_player / dist;
-            // Test FOV — en combat on est tolérant (la tête suit la cible).
-            let in_fov = fwd.dot(to_norm) >= BOT_FOV_COS
-                || d.last_saw_player_at.is_some(); // déjà en combat : agro 360°
-            if in_fov {
-                let trace = world.collision.trace_ray(bot_eye, player_eye, Contents::MASK_SHOT);
-                visible = trace.fraction >= 0.999;
-            }
-        }
+        let dist = to_player.length().max(1.0);
 
         // Mémoire d'agro raccourcie si le joueur est invisible : 0.5 s
         // au lieu des 2 s nominales, sinon le powerup ne servirait à rien
@@ -23091,10 +22324,14 @@ fn tick_bots(
             let missed = rand_unit_01() < miss_prob;
             if !missed {
                 let burst = profile.dmg_per_pellet * (profile.pellets as i32);
-                out.damage += burst;
-                out.last_mg_damager = Some(d.bot.name.clone());
-                out.last_mg_damager_idx = Some(idx);
-                out.last_hitscan_weapon = Some(profile.weapon);
+                if let Some(v) = victim {
+                    out.bot_hits.push((idx, v, burst, profile.weapon));
+                } else {
+                    out.damage += burst;
+                    out.last_mg_damager = Some(d.bot.name.clone());
+                    out.last_mg_damager_idx = Some(idx);
+                    out.last_hitscan_weapon = Some(profile.weapon);
+                }
                 // Rail trail tinté : on ne dessine un beam persistant que
                 // pour le Railgun (couleur + cadence qui justifient la
                 // trace).  Mix 50/50 avec la teinte du bot pour que le
@@ -24231,9 +23468,48 @@ fn queue_remote_players(
             .unwrap_or(ident);
         let head_m = upper_m * head_local;
 
-        r.draw_md3_animated(rig.lower.clone(), lower_m, tint, fa_l, fb_l, lerp_l);
-        r.draw_md3_animated(rig.upper.clone(), upper_m, tint, fa_u, fb_u, lerp_u);
-        r.draw_md3_animated(rig.head.clone(),  head_m,  tint, fa_h, fb_h, lerp_h);
+        r.draw_md3_lit(rig.lower.clone(), lower_m, tint, fa_l, fb_l, lerp_l, None);
+        r.draw_md3_lit(rig.upper.clone(), upper_m, tint, fa_u, fb_u, lerp_u, None);
+        r.draw_md3_lit(rig.head.clone(),  head_m,  tint, fa_h, fb_h, lerp_h, None);
+    }
+}
+
+/// Défilé de contrôle visuel (`Q3_LINEUP`) : personnages au repos, arme en
+/// main, tournés vers la caméra.
+fn queue_lineup(
+    r: &mut Renderer,
+    rigs: &[PlayerRig],
+    spec: &str,
+    terrain: Option<&q3_terrain::Terrain>,
+    time_sec: f32,
+    weapons: &[(WeaponId, Arc<Md3Gpu>)],
+) {
+    use glam::{Mat4 as GMat4, Vec3 as GVec3};
+    let v: Vec<f32> = spec.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+    let [first, count, dist] = v[..] else { return };
+    let (cam, yaw) = (r.camera_mut().position, r.camera_mut().angles.yaw.to_radians());
+    let (fwd, left) = (Vec3::new(yaw.cos(), yaw.sin(), 0.0), Vec3::new(-yaw.sin(), yaw.cos(), 0.0));
+    for k in 0..count as usize {
+        let rig = &rigs[(first as usize + k) % rigs.len()];
+        let at = cam + fwd * dist - left * ((k as f32 - (count - 1.0) * 0.5) * 46.0);
+        let z = terrain.map_or(cam.z - 50.0, |t| t.height_at(at.x, at.y));
+        // `lower.md3` a ses pieds 24 u sous l'origine.
+        let m = GMat4::from_translation(GVec3::new(at.x, at.y, z + 24.0))
+            * GMat4::from_rotation_z(yaw + std::f32::consts::PI + 0.45 - 0.2 * k as f32);
+        let range = |name: &str, def: AnimRange| rig.anims.get(name).copied().unwrap_or(def);
+        let (la, lb, lt) = range("LEGS_IDLE", bot_anims::LEGS_IDLE).sample(time_sec, rig.lower.num_frames());
+        let (ua, ub, ut) = range("TORSO_STAND", bot_anims::TORSO_STAND).sample(time_sec, rig.upper.num_frames());
+        let tag = |mesh: &Md3Gpu, a, b, t, name: &str| mesh.tag_transform(a, b, t, name).unwrap_or(GMat4::IDENTITY);
+        let upper = m * tag(&rig.lower, la, lb, lt, "tag_torso");
+        let head = upper * tag(&rig.upper, ua, ub, ut, "tag_head");
+        let white = [1.0; 4];
+        r.draw_md3_lit(rig.lower.clone(), m, white, la, lb, lt, None);
+        r.draw_md3_lit(rig.upper.clone(), upper, white, ua, ub, ut, None);
+        r.draw_md3_lit(rig.head.clone(), head, white, 0, 0, 0.0, None);
+        if let (Some(hand), false) = (rig.upper.tag_transform(ua, ub, ut, "tag_weapon"), weapons.is_empty()) {
+            let mesh = weapons[k % weapons.len()].1.clone();
+            r.draw_md3_lit(mesh, upper * torso_weapon_fix(hand), white, 0, 0, 0.0, None);
+        }
     }
 }
 
@@ -24379,12 +23655,21 @@ impl Drone {
 /// dans q3-bot, sans introduire de dépendance entre q3-bot et
 /// q3-terrain. L'adapter est un wrapper léger qui appelle
 /// `Terrain::trace_ray` et compare la fraction comme le BSP path.
-struct TerrainLos<'a>(&'a q3_terrain::Terrain);
+struct TerrainLos<'a>(&'a q3_terrain::Terrain, &'a SceneryColliders);
 
 impl<'a> q3_bot::LosWorld for TerrainLos<'a> {
     fn is_clear(&self, start: q3_math::Vec3, end: q3_math::Vec3) -> bool {
-        let tr = self.0.trace_ray(start, end);
-        tr.fraction >= 0.999
+        ground_or_wall(self.0, self.1, start, end).0 >= 0.999
+    }
+}
+
+/// Premier contact d'un tir avec le relief ou un bâtiment : (fraction du
+/// trajet, normale). Fraction 1 = rien touché.
+fn ground_or_wall(terrain: &q3_terrain::Terrain, walls: &SceneryColliders, from: Vec3, to: Vec3) -> (f32, Vec3) {
+    let ground = terrain.trace_ray(from, to);
+    match walls.wall_hit(from, to) {
+        Some((t, normal)) if t < ground.fraction => (t, normal),
+        _ => (ground.fraction, ground.plane_normal),
     }
 }
 
@@ -24653,11 +23938,7 @@ fn pick_wander_point(
     seed: u32,
     toward: Option<Vec3>,
 ) -> Option<Vec3> {
-    let sea = terrain.meta.water_level;
-    let walkable = |x: f32, y: f32| {
-        terrain.height_at(x, y) > sea + 3.0
-            && terrain.normal_at(x, y).z >= q3_game::movement::TERRAIN_MAX_WALK_SLOPE + 0.08
-    };
+    let walkable = |x: f32, y: f32| walkable(terrain, x, y);
     let mut state = seed | 1;
     let mut rnd = || {
         state ^= state << 13;
@@ -24667,6 +23948,8 @@ fn pick_wander_point(
     };
     // Avec un cap (`toward`) : parmi les trajets praticables, celui qui
     // en rapproche le plus. Sans cap : le premier trouvé.
+    // (Contre un mur ou sur un toit : les premiers pas servent à en sortir.)
+    let leaving = if terrain.building_over(from.x, from.y, 90.0).is_some() { 7 } else { 0 };
     let mut best: Option<(f32, Vec3)> = None;
     for _ in 0..12 {
         let angle = rnd() * std::f32::consts::TAU;
@@ -24675,7 +23958,7 @@ fn pick_wander_point(
         let steps = (dist / 60.0) as u32;
         let clear = (1..=steps).all(|k| {
             let p = from + dir * (k as f32 * 60.0);
-            walkable(p.x, p.y)
+            k <= leaving || walkable(p.x, p.y)
         });
         if clear {
             let p = from + dir * dist;
@@ -24690,6 +23973,97 @@ fn pick_wander_point(
         }
     }
     best.map(|(_, p)| p)
+}
+
+/// Chemin à pied de `from` vers `goal`, qui contourne maisons, falaises et
+/// eau : A* sur une grille de 80 u. `goal` trop loin : on va jusqu'au point
+/// exploré qui s'en approche le plus. Sept points au plus, lignes droites
+/// praticables entre deux. `None` si l'on n'avance pas.
+fn route_toward(terrain: &q3_terrain::Terrain, from: Vec3, goal: Vec3) -> Option<Vec<Vec3>> {
+    use std::cmp::Reverse;
+    const CELL: f32 = 80.0;
+    const EXPLORE: usize = 1_400;
+    let origin = from.truncate();
+    let at = |c: (i32, i32)| origin + glam::Vec2::new(c.0 as f32, c.1 as f32) * CELL;
+    let left = |c: (i32, i32)| (at(c) - goal.truncate()).length() / CELL;
+    // Coût d'une case : 1 au large, 3 le long d'un mur, aucun si fermée.
+    let mut known: hashbrown::HashMap<(i32, i32), Option<f32>> = hashbrown::HashMap::new();
+    let mut cost = |c: (i32, i32)| {
+        *known.entry(c).or_insert_with(|| {
+            let p = at(c);
+            let wall = terrain.building_over(p.x, p.y, 75.0).is_some();
+            // (Contre un mur ou dans une maison : on peut en sortir.)
+            let leaving = c.0.abs().max(c.1.abs()) <= 3;
+            if wall && !leaving && terrain.building_over(p.x, p.y, 24.0).is_some() {
+                return None;
+            }
+            let dry = terrain.height_at(p.x, p.y) > terrain.meta.water_level + 3.0;
+            let flat = terrain.normal_at(p.x, p.y).z >= q3_game::movement::TERRAIN_MAX_WALK_SLOPE + 0.04;
+            (dry && flat).then_some(if wall { 3.0 } else { 1.0 })
+        })
+    };
+    let key = |f: f32| Reverse((f * 64.0) as u32);
+    let mut open = std::collections::BinaryHeap::from([(key(left((0, 0))), (0, 0))]);
+    let mut seen: hashbrown::HashMap<(i32, i32), (f32, (i32, i32))> = hashbrown::HashMap::new();
+    seen.insert((0, 0), (0.0, (0, 0)));
+    let mut closed: hashbrown::HashSet<(i32, i32)> = hashbrown::HashSet::new();
+    let mut best = (left((0, 0)), (0, 0));
+    while let Some((_, c)) = open.pop() {
+        if !closed.insert(c) {
+            continue;
+        }
+        let d = left(c);
+        if d < best.0 {
+            best = (d, c);
+        }
+        if d < 1.0 || closed.len() >= EXPLORE {
+            break;
+        }
+        let g = seen[&c].0;
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+            let n = (c.0 + dx, c.1 + dy);
+            let Some(price) = cost(n) else { continue };
+            // (Pas de diagonale au ras d'un angle fermé.)
+            if dx != 0 && dy != 0 && (cost((c.0 + dx, c.1)).is_none() || cost((c.0, c.1 + dy)).is_none()) {
+                continue;
+            }
+            let ng = g + price * if dx != 0 && dy != 0 { 1.414 } else { 1.0 };
+            if seen.get(&n).map_or(true, |s| ng < s.0) {
+                seen.insert(n, (ng, c));
+                open.push((key(ng + left(n)), n));
+            }
+        }
+    }
+    let mut cells = vec![best.1];
+    while let Some(&(_, prev)) = cells.last().filter(|c| **c != (0, 0)).and_then(|c| seen.get(c)) {
+        cells.push(prev);
+    }
+    cells.reverse();
+    if cells.len() < 3 {
+        return None;
+    }
+    // Lissage : d'un point gardé, on vise la case la plus lointaine en vue.
+    let mut way = Vec::new();
+    let mut i = 0;
+    while i + 1 < cells.len() && way.len() < 7 {
+        let a = at(cells[i]);
+        let straight = |j: usize, cost: &mut dyn FnMut((i32, i32)) -> Option<f32>| {
+            let b = at(cells[j]);
+            let n = ((b - a).length() / 40.0).ceil().max(1.0) as u32;
+            (1..=n).all(|k| {
+                let q = (a + (b - a) * (k as f32 / n as f32) - origin) / CELL;
+                cost((q.x.round() as i32, q.y.round() as i32)) == Some(1.0)
+            })
+        };
+        let mut j = i + 1;
+        while j + 1 < cells.len() && j < i + 30 && straight(j + 1, &mut cost) {
+            j += 1;
+        }
+        let p = at(cells[j]);
+        way.push(Vec3::new(p.x, p.y, terrain.height_at(p.x, p.y) + 24.0));
+        i = j;
+    }
+    Some(way)
 }
 
 // ─── Match Battle Royale en zone ───────────────────────────────────────
@@ -24736,6 +24110,78 @@ struct Shelter {
     pos: Vec3,
     yaw: f32,
     hut: bool,
+}
+
+/// Place de l'objet `k` sur `n` autour de la caisse `idx` une fois ouverte —
+/// la même chez l'hôte et chez les clients. Serré dans une maison.
+fn loot_spot(terrain: &q3_terrain::Terrain, at: Vec3, indoor: bool, idx: usize, k: usize, n: usize) -> Vec3 {
+    let a = k as f32 * std::f32::consts::TAU / n.max(1) as f32 + idx as f32;
+    let reach = if indoor { 36.0 } else { 95.0 };
+    let (x, y) = (at.x + a.cos() * reach, at.y + a.sin() * reach);
+    let floor = if indoor { at.z } else { terrain.height_at(x, y) };
+    Vec3::new(x, y, floor + 30.0)
+}
+
+/// Place de la caisse dans le repère du bâtiment (cf. `buildings`).
+fn crate_place(build: q3_terrain::town::Build) -> [f32; 3] {
+    use q3_terrain::town::Build;
+    match build {
+        Build::Creole => [-130.0, -85.0, 0.0],
+        Build::Hut => [25.0, 35.0, 0.0],
+        Build::Villa => [0.0, 0.0, 124.0],
+        Build::Block => [30.0, 40.0, 496.0],
+        Build::Shop => [-65.0, 30.0, 0.0],
+        Build::Church => [-150.0, 0.0, 0.0],
+        Build::Temple => [-20.0, 0.0, 0.0],
+        Build::Hangar => [-160.0, 130.0, 104.0],
+        Build::Containers => [-98.0, 0.0, 102.5],
+        Build::Tower => [69.5, 50.0, 408.0],
+    }
+}
+
+/// Caisses des bâtiments : un sur trois en cache une, au fond d'une pièce,
+/// à l'étage ou sur le toit. Les toits d'immeubles et la tour de contrôle
+/// récompensent la grimpe d'un fusil de précision.
+fn town_crates(terrain: &q3_terrain::Terrain, center: Vec3, radius: f32, seed: u32) -> Vec<ZoneCrate> {
+    use q3_terrain::town::Build;
+    let Some(island) = terrain.source.as_ref() else { return Vec::new() };
+    let mut out = Vec::new();
+    for (i, j) in island.towns().lots() {
+        let roll = q3_terrain::synth::hash(i, j, seed);
+        if roll >= 0.33 {
+            continue;
+        }
+        let Some(lot) = island.lot(i, j) else { continue };
+        if (Vec3::new(lot.x, lot.y, 0.0) - center).truncate().length() > radius * 0.95 {
+            continue;
+        }
+        let [x, y, z] = crate_place(lot.build);
+        let [c, s] = lot.rot;
+        let pos = Vec3::new(lot.x + x * c - y * s, lot.y + x * s + y * c, lot.z + z);
+        let mut items: Vec<(&'static str, PickupKind)> = Vec::new();
+        let mut gun = |path, ammo_path, weapon: WeaponId, amount: i32| {
+            items.push((path, PickupKind::Weapon { weapon, ammo: amount / 2 }));
+            items.push((ammo_path, PickupKind::Ammo { slot: weapon.slot(), amount }));
+        };
+        match (lot.build, (roll * 300.0) as u32 % 3) {
+            (Build::Block | Build::Tower, _) | (_, 0) => {
+                gun("models/weapons2/railgun/railgun.md3", "models/powerups/ammo/railgunam.md3", WeaponId::Railgun, 10)
+            }
+            (_, 1) => gun("models/weapons2/shotgun/shotgun.md3", "models/powerups/ammo/shotgunam.md3", WeaponId::Shotgun, 10),
+            _ => gun("models/weapons2/plasma/plasma.md3", "models/powerups/ammo/plasmaam.md3", WeaponId::Plasmagun, 50),
+        }
+        match (roll * 3000.0) as u32 % 4 {
+            0 => items.push(("models/powerups/armor/armor_yel.md3", PickupKind::Armor { amount: 50 })),
+            1 => items.push(("models/powerups/holdable/medkit.md3", PickupKind::Holdable { kind: HoldableKind::Medkit })),
+            2 => items.push((
+                "models/powerups/instant/flight.md3",
+                PickupKind::Powerup { powerup: PowerupKind::Flight, duration: JETPACK_REFILL },
+            )),
+            _ => items.push(("models/powerups/health/large_cross.md3", PickupKind::Health { amount: 50, max_cap: 100 })),
+        }
+        out.push(ZoneCrate { pos, items, opened: false, supply: false, indoor: true });
+    }
+    out
 }
 
 /// Abris autour des camps (deux ou trois murets, une cabane un camp sur
@@ -24802,6 +24248,8 @@ struct ZoneCrate {
     opened: bool,
     /// Caisse de ravitaillement (rouge, butin rare).
     supply: bool,
+    /// Dans un bâtiment (hors de portée des bots).
+    indoor: bool,
 }
 
 /// Avion de ravitaillement : il passe au-dessus de `target` et y largue
@@ -24860,10 +24308,11 @@ fn zone_radius_for(base: f32, players: usize) -> f32 {
     (base.clamp(2_500.0, 40_000.0) * (players as f32 / 12.0).sqrt().max(1.0)).min(40_000.0)
 }
 
-/// Sol praticable : terre ferme, pente que l'on peut marcher.
+/// Sol praticable : terre ferme, pente que l'on peut marcher, hors des murs.
 fn walkable(terrain: &q3_terrain::Terrain, x: f32, y: f32) -> bool {
     terrain.height_at(x, y) > terrain.meta.water_level + 3.0
         && terrain.normal_at(x, y).z >= q3_game::movement::TERRAIN_MAX_WALK_SLOPE + 0.08
+        && terrain.building_over(x, y, 90.0).is_none()
 }
 
 /// Recentre une zone de match pour qu'elle ne soit pas surtout en mer :
@@ -25077,11 +24526,7 @@ fn find_travel_spot(terrain: &q3_terrain::Terrain, query: &str) -> Option<(Strin
 /// pentu, cherché en spirale (le point visé peut être en mer, dans une
 /// rivière ou sur une paroi). Renvoie la position des pieds + 48u.
 fn safe_spot_near(terrain: &q3_terrain::Terrain, x: f32, y: f32) -> Option<Vec3> {
-    let sea = terrain.meta.water_level;
-    let ok = |x: f32, y: f32| {
-        terrain.height_at(x, y) > sea + 3.0
-            && terrain.normal_at(x, y).z >= q3_game::movement::TERRAIN_MAX_WALK_SLOPE + 0.08
-    };
+    let ok = |x: f32, y: f32| walkable(terrain, x, y);
     let step = 60.0 * terrain.meta.world_scale.max(1.0);
     let spot = (0..400)
         .map(|k| {
@@ -25416,29 +24861,21 @@ fn draw_big_map(
     (ring, next_zone): (Option<MapCircle>, Option<MapCircle>),
     zone: Option<&ZoneMatch>,
 ) {
-    let (sw, sh) = (r.width() as f32, r.height() as f32);
+    let (sw, sh) = (r.hud_size().0, r.hud_size().1);
     let lay = BigMapLayout::of(rect, sw, sh);
     // Sans bandes d'aplats, c'est l'image de relief qui fait le fond.
     let frame = [0.30, 0.55, 0.85, 0.80];
     if runs.is_empty() {
         r.show_map_image(lay.x, lay.y, lay.w, lay.h, 0.72);
-        r.push_rect(lay.x - 6.0, lay.y - 6.0, lay.w + 12.0, 6.0, frame);
-        r.push_rect(lay.x - 6.0, lay.y + lay.h, lay.w + 12.0, 6.0, frame);
-        r.push_rect(lay.x - 6.0, lay.y, 6.0, lay.h, frame);
-        r.push_rect(lay.x + lay.w, lay.y, 6.0, lay.h, frame);
+        r.push_rect(lay.x - 2.0, lay.y - 2.0, lay.w + 4.0, 2.0, frame);
+        r.push_rect(lay.x - 2.0, lay.y + lay.h, lay.w + 4.0, 2.0, frame);
+        r.push_rect(lay.x - 2.0, lay.y, 2.0, lay.h, frame);
+        r.push_rect(lay.x + lay.w, lay.y, 2.0, lay.h, frame);
     } else {
         // Voile sur le jeu, puis la mer.
         r.push_rect(0.0, 0.0, sw, sh, [0.0, 0.01, 0.03, 0.72]);
         r.push_rect(lay.x - 6.0, lay.y - 6.0, lay.w + 12.0, lay.h + 12.0, frame);
         r.push_rect(lay.x, lay.y, lay.w, lay.h, [0.05, 0.19, 0.33, 1.0]);
-    }
-    // Rose des vents : le nord est en haut.
-    let (nx, ny) = (lay.x + lay.w - 34.0, lay.y + 20.0);
-    r.push_rect(nx - 16.0, ny - 12.0, 36.0, 58.0, [0.0, 0.0, 0.0, 0.55]);
-    r.push_text(nx - 6.0, ny - 6.0, 2.0, [1.0, 1.0, 1.0, 1.0], "N");
-    for k in 0..7 {
-        let half = k as f32 * 1.6;
-        r.push_rect(nx + 2.0 - half, ny + 16.0 + k as f32 * 3.0, half * 2.0 + 1.0, 3.0, [1.0, 0.40, 0.12, 1.0]);
     }
     let cols = BIG_MAP_COLS as f32;
     let rows = (cols * lay.world.3 / lay.world.2).round().max(1.0);
@@ -25458,71 +24895,36 @@ fn draw_big_map(
         .filter(|(_, d)| *d < 28.0)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(p, _)| p.name.as_str());
-    // Étiquettes déjà posées (x, y, largeur, hauteur) : une nouvelle
-    // étiquette se place à droite du lieu, sinon à gauche, au-dessus ou
-    // en dessous ; faute de place elle est omise (sauf le lieu survolé).
-    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
-    // Les lieux importants d'abord : ils gardent la meilleure place.
-    let mut order: Vec<&q3_terrain::Poi> = terrain.pois().iter().collect();
-    order.sort_by_key(|p| (hovered != Some(p.name.as_str()), std::cmp::Reverse(p.tier)));
-    for p in order {
-        let (px, py) = lay.to_screen(p.x, p.y);
-        if !lay.holds(px, py) {
-            continue;
-        }
-        let hot = hovered == Some(p.name.as_str());
-        let size = if hot { 12.0 } else { 7.0 };
-        r.push_rect(px - size * 0.5 - 1.0, py - size * 0.5 - 1.0, size + 2.0, size + 2.0, [0.0, 0.0, 0.0, 0.85]);
-        let color = if hot { [1.0, 1.0, 1.0, 1.0] } else { [1.0, 0.82, 0.25, 1.0] };
-        r.push_rect(px - size * 0.5, py - size * 0.5, size, size, color);
-        if hot || p.tier >= 3 {
-            let scale = if hot { 1.8 } else { 1.25 };
-            let name = hud_ascii(&p.name);
-            let (tw, th) = (name.len() as f32 * 8.0 * scale + 8.0, 8.0 * scale + 6.0);
-            let spots = [
-                (px + 7.0, py - th * 0.5),
-                (px - 7.0 - tw, py - th * 0.5),
-                (px - tw * 0.5, py - 9.0 - th),
-                (px - tw * 0.5, py + 9.0),
-            ];
-            let free = |&(x, y): &(f32, f32)| {
-                x >= lay.x && x + tw <= lay.x + lay.w
-                    && !placed.iter().any(|b| x < b.0 + b.2 && b.0 < x + tw && y < b.1 + b.3 && b.1 < y + th)
-            };
-            let Some((x, y)) = spots.iter().find(|s| free(s)).copied().or(hot.then_some(spots[0])) else {
-                continue;
-            };
-            placed.push((x, y, tw, th));
-            r.push_rect(x, y, tw, th, [0.0, 0.0, 0.0, if hot { 0.85 } else { 0.55 }]);
-            r.push_text(x + 4.0, y + 3.0, scale, color, &name);
-        }
-    }
-    // Match en zone : camps de butin, zone de départ, anneau courant.
-    let circle = |r: &mut Renderer, c: Vec3, radius: f32, color: [f32; 4]| {
-        for k in 0..120 {
-            let a = k as f32 / 120.0 * std::f32::consts::TAU;
-            let (x, y) = lay.to_screen(c.x + a.cos() * radius, c.y + a.sin() * radius);
-            if lay.holds(x, y) {
-                r.push_rect(x - 1.5, y - 1.5, 3.0, 3.0, color);
+    let dot = |r: &mut Renderer, x: f32, y: f32, d: f32, color: [f32; 4]| {
+        r.ui().push_panel(x - d * 0.5 - 1.5, y - d * 0.5 - 1.5, d + 3.0, d + 3.0, &Panel::flat(d, [0.0, 0.0, 0.0, 0.75]));
+        r.ui().push_panel(x - d * 0.5, y - d * 0.5, d, d, &Panel::flat(d * 0.5, color));
+    };
+    // Match en zone : zone de départ, anneau courant.
+    let circle = |r: &mut Renderer, c: Vec3, radius: f32, thick: f32, color: [f32; 4]| {
+        let at = |k: u32| {
+            let a = k as f32 / 180.0 * std::f32::consts::TAU;
+            lay.to_screen(c.x + a.cos() * radius, c.y + a.sin() * radius)
+        };
+        for k in 0..180 {
+            let (a, b) = (at(k), at(k + 1));
+            if lay.holds(a.0, a.1) && lay.holds(b.0, b.1) {
+                r.ui().push_line([a.0, a.1], [b.0, b.1], thick, color);
             }
         }
     };
     if let Some(z) = zone {
-        circle(r, z.center, z.radius, [1.0, 1.0, 1.0, 0.45]);
         // Caisses : pleines en bleu clair, vides en gris, ravitaillement en rouge.
         for c in &z.crates {
             let (x, y) = lay.to_screen(c.pos.x, c.pos.y);
-            let color = match (c.opened, c.supply) {
-                (true, _) => [0.5, 0.5, 0.5, 0.8],
-                (false, true) => [1.0, 0.25, 0.2, 1.0],
-                (false, false) => [0.55, 0.85, 1.0, 1.0],
-            };
             if lay.holds(x, y) {
-                r.push_rect(x - 3.5, y - 3.5, 7.0, 7.0, [0.0, 0.0, 0.0, 0.8]);
-                r.push_rect(x - 2.5, y - 2.5, 5.0, 5.0, color);
+                match (c.opened, c.supply) {
+                    (true, _) => dot(r, x, y, 5.0, [0.5, 0.5, 0.5, 0.7]),
+                    (false, true) => dot(r, x, y, 13.0, hud::RED),
+                    (false, false) => dot(r, x, y, 6.5, hud::CYAN),
+                }
             }
         }
-        // Trajet de l'avion (pointillé) et avion lui-même.
+    // Trajet de l'avion (pointillé) et avion lui-même.
         if let Some(p) = z.plane.as_ref() {
             let (a, b) = p.route();
             for k in 0..=48 {
@@ -25535,9 +24937,12 @@ fn draw_big_map(
             if let Some((x, y)) =
                 z.plane_pos().map(|q| lay.to_screen(q.x, q.y)).filter(|&(x, y)| lay.holds(x, y))
             {
-                r.push_rect(x - 5.0, y - 5.0, 10.0, 10.0, [0.0, 0.0, 0.0, 0.9]);
-                r.push_rect(x - 3.5, y - 3.5, 7.0, 7.0, [1.0, 1.0, 1.0, 1.0]);
-                r.push_text(x + 9.0, y - 6.0, 1.0, [1.0, 1.0, 1.0, 0.95], "PLANE");
+                let (a, b) = p.route();
+                let d = b - a;
+                let turn = std::f32::consts::FRAC_PI_2 - d.y.atan2(d.x);
+                r.ui().push_icon(Icon::Cursor, x, y, 34.0, turn, [0.0, 0.0, 0.0, 0.8]);
+                r.ui().push_icon(Icon::Cursor, x, y, 26.0, turn, hud::TEXT);
+                r.ui().push_label(x + 20.0, y - 7.0, 1.7, hud::TEXT, 0.04, "PLANE");
             }
         }
         // Ravitaillement : carré rouge sur son point de chute.
@@ -25547,14 +24952,13 @@ fn draw_big_map(
             .map(|sd| lay.to_screen(sd.target.x, sd.target.y))
             .filter(|&(x, y)| lay.holds(x, y))
         {
-            r.push_rect(x - 5.0, y - 5.0, 10.0, 10.0, [1.0, 0.25, 0.2, 1.0]);
-            r.push_text(x + 9.0, y - 6.0, 1.0, [1.0, 0.45, 0.35, 1.0], "SUPPLY");
+            dot(r, x, y, 13.0, hud::RED);
+            r.ui().push_label(x + 14.0, y - 7.0, 1.7, hud::RED, 0.04, "SUPPLY");
         }
         // Repère du joueur : croix jaune.
         if let Some((x, y)) = z.marker.map(|m| lay.to_screen(m.x, m.y)).filter(|&(x, y)| lay.holds(x, y)) {
-            let yellow = [1.0, 0.88, 0.15, 1.0];
-            r.push_rect(x - 9.0, y - 1.5, 18.0, 3.0, yellow);
-            r.push_rect(x - 1.5, y - 9.0, 3.0, 18.0, yellow);
+            r.ui().push_icon(Icon::Crosshair, x, y, 38.0, 0.0, [0.0, 0.0, 0.0, 0.8]);
+            r.ui().push_icon(Icon::Crosshair, x, y, 32.0, 0.0, hud::AMBER);
         }
     }
     if let Some((c, radius)) = ring {
@@ -25581,46 +24985,110 @@ fn draw_big_map(
                 }
             }
         }
-        circle(r, c, radius, [1.0, 0.40, 0.12, 1.0]);
+        circle(r, c, radius, 3.0, hud::ORANGE);
     }
     // Prochaine zone sûre : cercle blanc.
     if let Some((c, radius)) = next_zone.filter(|_| zone.is_some()) {
-        circle(r, c, radius, [1.0, 1.0, 1.0, 0.95]);
+        circle(r, c, radius, 3.0, hud::TEXT);
     }
-    // Buggys : losanges orange.
+    // Véhicules : losanges orange.
     for v in vehicles {
         let (x, y) = lay.to_screen(v.pos.x, v.pos.y);
         if lay.holds(x, y) {
-            r.push_rect(x - 3.0, y - 3.0, 6.0, 6.0, [0.0, 0.0, 0.0, 0.8]);
-            r.push_rect(x - 2.0, y - 2.0, 4.0, 4.0, [1.0, 0.55, 0.15, 1.0]);
+            r.ui().push_icon(Icon::Diamond, x, y, 17.0, 0.0, [0.0, 0.0, 0.0, 0.8]);
+            r.ui().push_icon(Icon::Diamond, x, y, 12.0, 0.0, hud::ORANGE);
         }
     }
-    // Joueur : point rouge + trait dans la direction du regard (ramené
-    // au bord s'il est hors de l'emprise).
+    // Lieux nommés. Étiquettes déjà posées (x, y, largeur, hauteur) : une
+    // nouvelle se place à droite du lieu, sinon à gauche, au-dessus ou en
+    // dessous ; faute de place elle est omise (sauf le lieu survolé).
+    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
+    // Les lieux importants d'abord : ils gardent la meilleure place.
+    let mut order: Vec<&q3_terrain::Poi> = terrain.pois().iter().collect();
+    order.sort_by_key(|p| (hovered != Some(p.name.as_str()), std::cmp::Reverse(p.tier)));
+    for p in order {
+        let (px, py) = lay.to_screen(p.x, p.y);
+        if !lay.holds(px, py) {
+            continue;
+        }
+        let hot = hovered == Some(p.name.as_str());
+        let color = if hot { hud::TEXT } else { hud::AMBER };
+        dot(r, px, py, if hot { 14.0 } else { 8.0 }, color);
+        if hot || p.tier >= 3 {
+            let scale = if hot { 2.4 } else { 1.7 };
+            let name = hud_ascii(&p.name).to_uppercase();
+            let (tw, th) = (r.ui().label_width(scale, &name) + 14.0, 8.0 * scale + 8.0);
+            let spots = [
+                (px + 10.0, py - th * 0.5),
+                (px - 10.0 - tw, py - th * 0.5),
+                (px - tw * 0.5, py - 11.0 - th),
+                (px - tw * 0.5, py + 11.0),
+            ];
+            let free = |&(x, y): &(f32, f32)| {
+                x >= lay.x && x + tw <= lay.x + lay.w
+                    && !placed.iter().any(|b| x < b.0 + b.2 && b.0 < x + tw && y < b.1 + b.3 && b.1 < y + th)
+            };
+            let Some((x, y)) = spots.iter().find(|s| free(s)).copied().or(hot.then_some(spots[0])) else {
+                continue;
+            };
+            placed.push((x, y, tw, th));
+            r.ui().push_panel(x, y, tw, th, &Panel::flat(5.0, [0.02, 0.03, 0.05, if hot { 0.92 } else { 0.66 }]));
+            r.ui().push_label(x + 7.0, y + 4.0, scale, color, 0.04, &name);
+        }
+    }
+    // Joueur : flèche tournée comme le regard (ramenée au bord s'il est
+    // hors de l'emprise).
     let (px, py) = lay.to_screen(player_pos.x, player_pos.y);
     let (px, py) = (px.clamp(lay.x, lay.x + lay.w), py.clamp(lay.y, lay.y + lay.h));
-    let yaw = player_yaw.to_radians();
-    for k in 1..=6 {
-        let d = k as f32 * 4.0;
-        r.push_rect(px + yaw.cos() * d - 1.5, py - yaw.sin() * d - 1.5, 3.0, 3.0, [1.0, 1.0, 1.0, 0.95]);
-    }
-    r.push_rect(px - 6.0, py - 6.0, 12.0, 12.0, [0.0, 0.0, 0.0, 0.9]);
-    r.push_rect(px - 4.0, py - 4.0, 8.0, 8.0, [1.0, 0.20, 0.15, 1.0]);
+    let turn = (90.0 - player_yaw).to_radians();
+    r.ui().push_icon(Icon::Cursor, px, py, 42.0, turn, [0.0, 0.0, 0.0, 0.9]);
+    r.ui().push_icon(Icon::Cursor, px, py, 32.0, turn, hud::GREEN);
+    // Colonnes de part et d'autre : titre et légende à gauche, touches à
+    // droite. (Écran trop étroit : on les pose par-dessus la carte.)
+    let (left, width) = hud_safe_rect_x(sw, sh);
+    let right = left + width;
     let title = match zone {
         Some(z) => hud_ascii(&z.place).to_uppercase(),
         None => "REUNION ISLAND".to_string(),
     };
-    r.push_text(lay.x, lay.y - 30.0, 1.6, [1.0, 1.0, 1.0, 0.95], &title);
+    let x = (lay.x - 384.0).max(left + 16.0);
+    r.ui().push_label(x, lay.y, 3.2, hud::TEXT, 0.12, &title);
+    r.ui().push_label(x, lay.y + 34.0, 1.8, hud::MUTED, 0.03, if zone.is_some() { "BATTLE ROYALE" } else { "FREE ROAM" });
+    let mut legend = vec![("YOU", 0), ("VEHICLE", 1), ("PLACE", 2)];
     if zone.is_some() {
-        let legend = "WHITE: NEXT ZONE    BLUE: CRATE    RED: SUPPLY    ORANGE: BUGGY    YELLOW: MARKER";
-        r.push_text(lay.x, lay.y + lay.h + 30.0, 1.0, [0.8, 0.86, 0.95, 0.85], legend);
+        legend.extend([("LOOT CRATE", 3), ("SUPPLY DROP", 4), ("YOUR MARKER", 5), ("STORM EDGE", 6), ("NEXT ZONE", 7)]);
     }
-    let hint = if zone.is_some() {
-        "WHEEL: ZOOM    LEFT CLICK: MARKER    RIGHT CLICK: NEW MATCH THERE    F5: RESTART    M: CLOSE"
+    let y0 = lay.y + 72.0;
+    hud::plate(r, x, y0, 264.0, legend.len() as f32 * 34.0 + 24.0, 1.0);
+    for (k, (name, kind)) in legend.into_iter().enumerate() {
+        let (cx, cy) = (x + 30.0, y0 + 29.0 + k as f32 * 34.0);
+        match kind {
+            0 => r.ui().push_icon(Icon::Cursor, cx, cy, 26.0, 0.0, hud::GREEN),
+            1 => r.ui().push_icon(Icon::Diamond, cx, cy, 15.0, 0.0, hud::ORANGE),
+            2 => dot(r, cx, cy, 9.0, hud::AMBER),
+            3 => dot(r, cx, cy, 9.0, hud::CYAN),
+            4 => dot(r, cx, cy, 13.0, hud::RED),
+            5 => r.ui().push_icon(Icon::Crosshair, cx, cy, 26.0, 0.0, hud::AMBER),
+            6 => r.ui().push_line([cx - 12.0, cy], [cx + 12.0, cy], 3.0, hud::ORANGE),
+            _ => r.ui().push_line([cx - 12.0, cy], [cx + 12.0, cy], 3.0, hud::TEXT),
+        }
+        r.ui().push_label(x + 56.0, cy - 7.0, 1.8, hud::TEXT, 0.03, name);
+    }
+    let keys: &[(&str, &str)] = if zone.is_some() {
+        &[("WHEEL", "ZOOM"), ("LEFT CLICK", "MARKER"), ("RIGHT CLICK", "NEW MATCH"), ("F5", "RESTART"), ("M", "CLOSE")]
     } else {
-        "WHEEL: ZOOM    LEFT CLICK: FAST TRAVEL    RIGHT CLICK: BATTLE ROYALE THERE    M: CLOSE"
+        &[("WHEEL", "ZOOM"), ("LEFT CLICK", "TRAVEL"), ("RIGHT CLICK", "NEW MATCH"), ("M", "CLOSE")]
     };
-    r.push_text(lay.x, lay.y + lay.h + 12.0, 1.1, [0.85, 0.92, 1.0, 0.9], hint);
+    let x = (lay.x + lay.w + 40.0).min(right - 340.0);
+    hud::plate(r, x, lay.y, 324.0, keys.len() as f32 * 42.0 + 22.0, 1.0);
+    for (k, (key, what)) in keys.iter().enumerate() {
+        let y = lay.y + 18.0 + k as f32 * 42.0;
+        let w = hud::key_cap(r, x + 16.0, y, 1.9, key);
+        r.ui().push_label(x + 30.0 + w, y + 5.0, 1.9, hud::TEXT, 0.03, what);
+    }
+    // Le nord est en haut.
+    hud::centered(r, lay.x + lay.w - 30.0, lay.y + 40.0, 2.4, hud::TEXT, 0.12, "N");
+    r.ui().push_icon(Icon::Cursor, lay.x + lay.w - 30.0, lay.y + 22.0, 24.0, 0.0, hud::ORANGE);
 }
 
 /// Île de la Réunion procédurale, calée sur les POI réels — utilisée
@@ -25687,6 +25155,34 @@ fn bot_scale(idx: usize) -> f32 {
 ///
 /// On évite volontairement d'ajouter la crate `dirs` pour garder le
 /// graphe de deps léger — ces variables couvrent 99 % des installations.
+/// Modèles d'objets, dans leur ordre de chargement (cf. `App::read_glb`).
+const PICKUP_MODELS: [&str; 24] = [
+    "assets/models/ammo_crate.glb",
+    "assets/models/quad_pickup.glb",
+    "assets/models/health_pack.glb",
+    "assets/models/railgun_pickup.glb",
+    "assets/models/grenade_ammo.glb",
+    "assets/models/rocket_ammo.glb",
+    "assets/models/cell_ammo.glb",
+    "assets/models/lg_ammo.glb",
+    "assets/models/big_armor.glb",
+    "assets/models/plasma_pickup.glb",
+    "assets/models/railgun_ammo.glb",
+    "assets/models/regen_pickup.glb",
+    "assets/models/machinegun_pickup.glb",
+    "assets/models/bfg_pickup.glb",
+    "assets/models/lightninggun_pickup.glb",
+    "assets/models/shotgun_pickup.glb",
+    "assets/models/grenadelauncher_pickup.glb",
+    "assets/models/gauntlet_pickup.glb",
+    "assets/models/shotgun_ammo.glb",
+    "assets/models/bfg_ammo.glb",
+    "assets/models/rocketlauncher_pickup.glb",
+    "assets/models/combat_armor.glb",
+    "assets/models/medkit.glb",
+    "assets/models/armor_shard.glb",
+];
+
 /// **Asset search bases** (v0.9.5+) — retourne la liste des
 /// répertoires racine où chercher les assets disque (GLB, music,
 /// terrain).  Permet à l'utilisateur de lancer `cargo run` depuis
@@ -26084,7 +25580,8 @@ fn queue_pickups(
             )
         {
             let s = quad_pickup_scale.unwrap();
-            r.queue_prop("quad_pickup", make_glb_model(s, yaw, trans), [1.0, 1.0, 1.0, 1.0]);
+            // (Modèle sans texture : le bleu électrique vient d'ici.)
+            r.queue_prop("quad_pickup", make_glb_model(s, yaw, trans), [0.10, 0.42, 1.6, 1.0]);
             continue;
         }
 
@@ -26733,29 +26230,19 @@ fn draw_netvr_status(
     rtt_ms: Option<u32>,
     stage: Option<&crate::net::ClientStage>,
 ) {
-    use crate::logo::palette;
-
     let networked = !matches!(mode, crate::net::NetMode::SinglePlayer);
     if !networked && !vr_on {
         return; // rien à afficher en solo non-VR
     }
 
-    // Coordonnées en pixels écran.  Marge identique au watermark HUD.
-    let margin_x = 12.0;
-    let margin_y = 12.0;
-    let text_scale = 2.0; // SDF text scale ; cf. `push_text` — 1 glyphe = 8 px logiques
-    let glyph_w = 8.0 * text_scale;
-    let pad_x = glyph_w * 0.5;
-    let pad_y = text_scale * 2.0;
-    let line_h = 8.0 * text_scale + pad_y * 2.0;
-
-    let mut y = margin_y;
-
+    let (w, h) = r.hud_size();
+    let x = hud_safe_rect_x(w, h).0 + hud::MARGIN;
+    let mut y = 24.0;
     if networked {
-        let (label, color_bg) = match mode {
+        let (label, accent) = match mode {
             crate::net::NetMode::Server { bind_addr, .. } => (
                 format!("HOST {bind_addr}"),
-                [palette::ORANGE[0] * 0.55, palette::ORANGE[1] * 0.35, 0.08, 0.80],
+                hud::ORANGE,
             ),
             crate::net::NetMode::Client { server_addr }
                 if matches!(stage, Some(crate::net::ClientStage::Failed(_))) =>
@@ -26764,7 +26251,7 @@ fn draw_netvr_status(
                     Some(crate::net::ClientStage::Failed(why)) => why.as_str(),
                     _ => "",
                 };
-                (format!("NET  {server_addr}  {why}"), [0.60, 0.12, 0.10, 0.90])
+                (format!("NET  {server_addr}  {why}"), hud::RED)
             }
             crate::net::NetMode::Client { server_addr } => {
                 let ping = rtt_ms
@@ -26772,68 +26259,22 @@ fn draw_netvr_status(
                     .unwrap_or_else(|| "  --ms".to_string());
                 (
                     format!("NET  {server_addr}{ping}"),
-                    [0.10, 0.30, 0.55, 0.80],
+                    hud::CYAN,
                 )
             }
             crate::net::NetMode::DemoPlayback { path } => {
                 let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("demo");
                 (
                     format!("DEMO  {name}"),
-                    [0.20, 0.20, 0.30, 0.80],
+                    hud::MUTED,
                 )
             }
             crate::net::NetMode::SinglePlayer => unreachable!(),
         };
-        let text_w = label.len() as f32 * glyph_w;
-        r.push_rect(
-            margin_x,
-            y,
-            text_w + pad_x * 2.0,
-            line_h,
-            color_bg,
-        );
-        // Ombre + texte en CREAM.
-        r.push_text(
-            margin_x + pad_x + 1.0,
-            y + pad_y + 1.0,
-            text_scale,
-            [0.0, 0.0, 0.0, 0.8],
-            &label,
-        );
-        r.push_text(
-            margin_x + pad_x,
-            y + pad_y,
-            text_scale,
-            palette::CREAM,
-            &label,
-        );
-        y += line_h + 4.0;
+        y += hud::notice(r, x, y, 2.0, accent, &label, 1.0) + 6.0;
     }
-
     if vr_on {
-        let label = "VR";
-        let text_w = label.len() as f32 * glyph_w;
-        r.push_rect(
-            margin_x,
-            y,
-            text_w + pad_x * 2.0,
-            line_h,
-            [0.08, 0.40, 0.55, 0.82],
-        );
-        r.push_text(
-            margin_x + pad_x + 1.0,
-            y + pad_y + 1.0,
-            text_scale,
-            [0.0, 0.0, 0.0, 0.8],
-            label,
-        );
-        r.push_text(
-            margin_x + pad_x,
-            y + pad_y,
-            text_scale,
-            [0.65, 0.95, 1.00, 1.0],
-            label,
-        );
+        hud::notice(r, x, y, 2.0, hud::CYAN, "VR", 1.0);
     }
 }
 
@@ -26850,8 +26291,6 @@ fn draw_pickup_respawn_indicators(
 ) {
     const INDICATOR_WINDOW: f32 = 5.0;
     const INDICATOR_MAX_DIST: f32 = 2000.0;
-    let scale = 1.5;
-    let char_w = 8.0 * scale;
     for p in pickups {
         let Some(respawn_at) = p.respawn_at else { continue };
         let remaining = respawn_at - now;
@@ -26884,12 +26323,7 @@ fn draw_pickup_respawn_indicators(
         };
         let a = alpha * dist_fade;
         let text = format!("{:.1}", remaining);
-        let tw = text.len() as f32 * char_w;
-        let tx = sx - tw * 0.5;
-        let ty = sy - 8.0 * scale * 0.5;
-        // Ombre + chiffre cyan — distinct du damage-number orange/rouge.
-        r.push_text(tx + 1.0, ty + 1.0, scale, [0.0, 0.0, 0.0, 0.8 * a], &text);
-        r.push_text(tx, ty, scale, [0.6, 0.9, 1.0, a], &text);
+        hud::centered(r, sx, sy - 9.0, 2.2, hud::fade(hud::CYAN, a), 0.08, &text);
     }
 }
 
@@ -26899,100 +26333,16 @@ fn draw_pickup_respawn_indicators(
 /// (plus proches du haut de pile), la plus récente en bas — on lit
 /// de bas en haut comme un terminal Quake.
 fn draw_chat_feed(r: &mut Renderer, chat: &[ChatLine], now: f32) {
-    use crate::logo::palette;
-    if chat.is_empty() {
-        return;
-    }
-    let text_scale = 1.6;
-    let glyph_w = 8.0 * text_scale;
-    let glyph_h = 8.0 * text_scale;
-    let pad_x = glyph_w * 0.4;
-    let pad_y = text_scale * 1.5;
-    let line_h = glyph_h + pad_y * 2.0;
-    let gap = 3.0;
-
-    // On rend `chat` en ordre chrono (plus ancienne en haut) mais on
-    // empile depuis le bas, donc on parcourt à l'envers et on décrémente
-    // le `y` en partant d'une origine basse.
-    let screen_w = r.width() as f32;
-    let screen_h = r.height() as f32;
-    // Marge basse : on laisse ~80 px pour ne pas taper dans le watermark
-    // ni le HUD d'ammo s'il pousse vers la gauche.
-    let margin_x = 14.0;
-    let margin_bottom = 80.0;
-    let mut y = screen_h - margin_bottom - line_h;
-
+    let (w, h) = r.hud_size();
+    let x = hud_safe_rect_x(w, h).0 + hud::MARGIN;
+    // Empilé vers le haut, au-dessus de la santé et du jetpack.
+    let mut y = h - hud::MARGIN - 92.0 - 100.0;
     for line in chat.iter().rev() {
-        // Fade alpha sur dernier quart de vie.
-        let remaining = (line.expire_at - now).max(0.0);
-        let frac = (remaining / line.lifetime.max(1e-3)).clamp(0.0, 1.0);
-        let alpha = if frac > 0.25 {
-            1.0
-        } else {
-            (frac / 0.25).clamp(0.0, 1.0)
-        };
-        let prefix = format!("{}: ", line.speaker);
-        let full = format!("{prefix}{}", line.text);
-        // Largeur estimée : une ligne de chat tient sur une largeur max,
-        // on clampe pour ne pas déborder du HUD (utile sur 720p étroit).
-        let max_chars = ((screen_w - margin_x * 2.0 - pad_x * 2.0) / glyph_w).floor() as usize;
-        let shown = if full.len() > max_chars.max(8) {
-            // Garder ~max_chars-1 puis ellipse — évite le wrap multi-ligne.
-            let mut s = full[..full.len().min(max_chars.saturating_sub(1))].to_string();
-            s.push('…');
-            s
-        } else {
-            full
-        };
-        let text_w = shown.len() as f32 * glyph_w;
-        // Fond : bleu nuit semi-translucide modulé par alpha.
-        r.push_rect(
-            margin_x,
-            y,
-            text_w + pad_x * 2.0,
-            line_h,
-            [
-                palette::MIDNIGHT[0],
-                palette::MIDNIGHT[1],
-                palette::MIDNIGHT[2],
-                0.75 * alpha,
-            ],
-        );
-        // Liseré orange à gauche — accent visuel cohérent avec le logo.
-        r.push_rect(
-            margin_x,
-            y,
-            2.0,
-            line_h,
-            [
-                palette::ORANGE[0],
-                palette::ORANGE[1],
-                palette::ORANGE[2],
-                alpha,
-            ],
-        );
-        // Ombre + texte.
-        r.push_text(
-            margin_x + pad_x + 1.0,
-            y + pad_y + 1.0,
-            text_scale,
-            [0.0, 0.0, 0.0, 0.85 * alpha],
-            &shown,
-        );
-        r.push_text(
-            margin_x + pad_x,
-            y + pad_y,
-            text_scale,
-            [
-                palette::CREAM[0],
-                palette::CREAM[1],
-                palette::CREAM[2],
-                alpha,
-            ],
-            &shown,
-        );
-        y -= line_h + gap;
-        if y < 0.0 {
+        // Fondu sur le dernier quart de vie.
+        let left = ((line.expire_at - now) / line.lifetime.max(1e-3)).clamp(0.0, 1.0);
+        let text: String = hud_ascii(&format!("{}:  {}", line.speaker, line.text)).chars().take(64).collect();
+        y -= hud::notice(r, x, y, 1.9, hud::ORANGE, &text, (left * 4.0).min(1.0)) + 5.0;
+        if y < h * 0.3 {
             break;
         }
     }
@@ -27010,67 +26360,15 @@ fn draw_pickup_toasts(r: &mut Renderer, toasts: &[PickupToast], now: f32) {
     if toasts.is_empty() {
         return;
     }
-    let text_scale = 2.0;
-    let glyph_w = 8.0 * text_scale;
-    let glyph_h = 8.0 * text_scale;
-    let pad_x = glyph_w * 0.6;
-    let pad_y = text_scale * 2.0;
-    let line_h = glyph_h + pad_y * 2.0;
-    let gap = 4.0;
-
-    let screen_w = r.width() as f32;
-    let screen_h = r.height() as f32;
-    // Ancrage : ~35 % de la hauteur sous le centre (plus bas que le crosshair,
-    // plus haut que le HUD de health/armor).  Les toasts s'empilent vers le
-    // haut à partir de là, le dernier pickup toujours en bas de la pile.
-    let anchor_y = screen_h * 0.68;
-    let mut y = anchor_y - line_h;
-
+    let (w, h) = r.hud_size();
+    let scale = 2.1;
+    // Le dernier ramassage en bas de la pile.
+    let mut y = h * 0.74;
     for t in toasts.iter().rev() {
-        let remaining = (t.expire_at - now).max(0.0);
-        let frac = (remaining / t.lifetime.max(1e-3)).clamp(0.0, 1.0);
-        // Fade sur le dernier quart + pop-in rapide sur le premier 10 %
-        // (scale-in visuel serait plus classe mais coûte un shader dédié ;
-        // alpha-pop est suffisant pour accrocher l'œil).
-        let alpha = if frac > 0.25 {
-            1.0
-        } else {
-            (frac / 0.25).clamp(0.0, 1.0)
-        };
-        let text_w = t.text.len() as f32 * glyph_w;
-        let box_w = text_w + pad_x * 2.0;
-        let x = (screen_w - box_w) * 0.5;
-        // Fond noir semi-opaque — lisibilité garantie quelle que soit la
-        // scène derrière.
-        r.push_rect(x, y, box_w, line_h, [0.0, 0.0, 0.0, 0.55 * alpha]);
-        // Liseré coloré à gauche pour relayer la catégorie (jaune arme,
-        // couleur powerup, blanc holdable).
-        r.push_rect(
-            x,
-            y,
-            3.0,
-            line_h,
-            [t.color[0], t.color[1], t.color[2], alpha],
-        );
-        // Ombre + texte.
-        r.push_text(
-            x + pad_x + 1.0,
-            y + pad_y + 1.0,
-            text_scale,
-            [0.0, 0.0, 0.0, 0.85 * alpha],
-            &t.text,
-        );
-        r.push_text(
-            x + pad_x,
-            y + pad_y,
-            text_scale,
-            [t.color[0], t.color[1], t.color[2], alpha],
-            &t.text,
-        );
-        y -= line_h + gap;
-        if y < 0.0 {
-            break;
-        }
+        let left = ((t.expire_at - now) / t.lifetime.max(1e-3)).clamp(0.0, 1.0);
+        let width = r.ui().label_width(scale, &t.text) + 15.0 * scale;
+        y -= 15.0 * scale + 6.0;
+        hud::notice(r, (w - width) * 0.5, y, scale, t.color, &t.text, (left * 4.0).min(1.0));
     }
 }
 
@@ -27082,66 +26380,20 @@ fn draw_pickup_toasts(r: &mut Renderer, toasts: &[PickupToast], now: f32) {
 ///   3. Le chiffre du compteur (ceil) en énorme, couleur pulsée par
 ///      seconde entière pour donner un effet "tick" visuel.
 fn draw_warmup_overlay(r: &mut Renderer, remaining: f32) {
-    let w = r.width() as f32;
-    let h = r.height() as f32;
-    // Voile global très discret — juste de quoi tirer la saturation vers
-    // le bas pour que l'overlay ressorte.
+    let w = r.hud_size().0;
+    let h = r.hud_size().1;
     r.push_rect(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.18]);
-
-    let label = "MATCH BEGINS IN";
-    let label_scale = 2.5;
-    let label_gw = 8.0 * label_scale;
-    let label_gh = 8.0 * label_scale;
-    let label_w = label.len() as f32 * label_gw;
-    let label_x = (w - label_w) * 0.5;
-    let label_y = h * 0.38;
-    // Ombre + texte.
-    r.push_text(
-        label_x + 2.0,
-        label_y + 2.0,
-        label_scale,
-        [0.0, 0.0, 0.0, 0.85],
-        label,
-    );
-    r.push_text(
-        label_x,
-        label_y,
-        label_scale,
-        [1.0, 0.95, 0.6, 1.0],
-        label,
-    );
-
-    // Le chiffre : on l'arrondit UP pour afficher "3" durant la 1re
-    // seconde, "2" durant la 2e, etc.  Minimum 1 affiché tant que le
-    // warmup n'est pas strictement fini.
-    let seconds_shown = remaining.ceil().max(1.0) as i32;
-    let digit = format!("{seconds_shown}");
-    let digit_scale = 10.0;
-    let digit_gw = 8.0 * digit_scale;
-    let digit_gh = 8.0 * digit_scale;
-    let digit_w = digit.len() as f32 * digit_gw;
-    let digit_x = (w - digit_w) * 0.5;
-    let digit_y = label_y + label_gh + 24.0;
-
-    // Pulse : chaque seconde, la première moitié est en "pop" brillant,
-    // la seconde moitié décroît vers la couleur de base.  Donne le
-    // "thump-thump" visuel d'un countdown.
-    let frac = remaining.fract();
-    let pulse = if frac > 0.5 { (frac - 0.5) * 2.0 } else { 1.0 };
-    let tint = [1.0, 0.4 + 0.5 * pulse, 0.1 + 0.4 * pulse, 1.0];
-
-    r.push_text(
-        digit_x + 3.0,
-        digit_y + 3.0,
-        digit_scale,
-        [0.0, 0.0, 0.0, 0.85],
-        &digit,
-    );
-    r.push_text(digit_x, digit_y, digit_scale, tint, &digit);
-
-    // Consomme le glyph pour éviter un "unused" warning sur certaines
-    // configs.
-    let _ = digit_gh;
+    // Chiffre arrondi au-dessus (« 3 » pendant la première seconde), dans
+    // un anneau qui se vide à chaque seconde.
+    let seconds = remaining.ceil().max(1.0);
+    let (cx, cy) = (w * 0.5, h * 0.42);
+    let turn = std::f32::consts::TAU * (1.0 - (seconds - remaining)).clamp(0.02, 1.0);
+    let start = -std::f32::consts::FRAC_PI_2;
+    r.ui().push_glow(cx - 70.0, cy - 70.0, 140.0, 140.0, 70.0, 60.0, [0.0, 0.0, 0.0, 0.5]);
+    r.ui().push_arc(cx, cy, 92.0, 7.0, 0.0, std::f32::consts::TAU, hud::rgb(0x8FB4DC, 0.18));
+    r.ui().push_arc(cx, cy, 92.0, 7.0, start, start + turn, hud::ORANGE);
+    hud::centered(r, cx, cy - 54.0, 13.5, hud::AMBER, 0.14, &format!("{seconds:.0}"));
+    hud::centered(r, cx, cy - 146.0, 3.0, hud::TEXT, 0.08, "MATCH BEGINS IN");
 }
 
 #[cfg(test)]
@@ -27844,6 +27096,73 @@ mod big_map_tests {
             assert!((wx - p.x).abs() < 50.0 && (wy - p.y).abs() < 50.0);
         }
         assert!(lay.to_world(0.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn house_crates_rest_on_a_floor_within_reach() {
+        let mut wrong = Vec::new();
+        for build in q3_terrain::town::Build::ALL {
+            let [x, y, z] = crate_place(build);
+            let slabs = crate::buildings::solids(build);
+            let over = |s: &crate::buildings::Slab, grow: f32| {
+                (x - s.center[0]).abs() < s.half[0] + grow && (y - s.center[1]).abs() < s.half[1] + grow
+            };
+            let floor = slabs
+                .iter()
+                .filter(|s| over(s, 0.0))
+                .map(|s| s.top)
+                .filter(|top| *top <= z + 6.0)
+                .fold(0.0, f32::max);
+            if (floor - z).abs() > 6.0 {
+                wrong.push(format!("{build:?} : caisse à {z}, sol à {floor}"));
+            }
+            for s in slabs.iter().filter(|s| over(s, 12.0) && s.top > z + 8.0 && s.bottom < z + 30.0) {
+                wrong.push(format!("{build:?} : gênée par {:?} ±{:?}, {} à {}", s.center, s.half, s.bottom, s.top));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn bots_find_their_way_through_a_town() {
+        let t = terrain();
+        let town = t.pois().iter().find(|p| p.name == "Saint-Denis").expect("Saint-Denis");
+        let (mut reached, mut tried, mut plans) = (0, 0, 0);
+        let clock = std::time::Instant::now();
+        for k in 0..40u32 {
+            let spot = |r: f32, a: f32| {
+                let (x, y) = (town.x + r * a.cos(), town.y + r * a.sin());
+                Vec3::new(x, y, t.height_at(x, y) + 24.0)
+            };
+            let goal = spot(600.0, k as f32 * 1.7);
+            let mut at = spot(2_600.0 + k as f32 * 35.0, k as f32 * 2.4);
+            if !walkable(&t, goal.x, goal.y) || t.height_at(at.x, at.y) < t.meta.water_level + 5.0 {
+                continue;
+            }
+            tried += 1;
+            for _ in 0..8 {
+                plans += 1;
+                let Some(way) = route_toward(&t, at, goal) else { break };
+                // Aucun tronçon ne traverse une maison (départ à part).
+                for (n, w) in way.windows(2).enumerate() {
+                    for s in 0..=20 {
+                        let p = w[0].lerp(w[1], s as f32 / 20.0);
+                        assert!(
+                            (p - at).truncate().length() < 360.0 || t.building_over(p.x, p.y, 0.0).is_none(),
+                            "trajet {k}, tronçon {n} : à travers une maison"
+                        );
+                    }
+                }
+                at = *way.last().expect("chemin vide");
+                if (at - goal).truncate().length() < 200.0 {
+                    reached += 1;
+                    break;
+                }
+            }
+        }
+        let ms = clock.elapsed().as_secs_f32() * 1000.0 / plans as f32;
+        println!("{reached}/{tried} trajets aboutis, {ms:.2} ms par calcul");
+        assert!(tried >= 15 && reached * 20 >= tried * 19, "{reached}/{tried}");
     }
 
     #[test]

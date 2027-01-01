@@ -57,6 +57,7 @@ pub mod metadata;
 pub mod poi;
 pub mod clipmap;
 pub mod synth;
+pub mod town;
 
 use std::io::Read;
 use std::path::Path;
@@ -118,6 +119,12 @@ pub struct Terrain {
 }
 
 impl Terrain {
+    /// Bâtiment dont l'emprise, élargie de `margin`, couvre `(x, y)`.
+    pub fn building_over(&self, x: f32, y: f32, margin: f32) -> Option<town::Lot> {
+        let island = self.source.as_ref()?;
+        island.towns().over(x, y, margin, &|x, y| island.natural(x, y, 0.0), island.sea_level())
+    }
+
     /// Charge un terrain depuis le triple `.r16 + .splat.png + .json`
     /// produit par `tools/dem_to_terrain.py`.
     ///

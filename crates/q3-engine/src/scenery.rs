@@ -18,12 +18,13 @@
 //! | forêt d'altitude             | fougères arborescentes (fanjans)        |
 //! | landes des hauts, remparts   | buissons, blocs de basalte              |
 //! | coulées de la Fournaise      | blocs de lave, quasi aucune végétation  |
-//! | villes (POI)                 | arbres de jardin (pas de bâti)          |
+//! | villes (POI)                 | rues, bâtiments ([`crate::buildings`])  |
 
 use q3_math::Vec3;
 use q3_renderer::scenery::{SceneryInstance, SceneryKind, SceneryMesh, SceneryVertex};
 use q3_terrain::poi::PoiKind;
 use q3_terrain::synth::{fbm, hash, smoothstep, Ground};
+use q3_terrain::town::{Build, Lot, LOT};
 use q3_terrain::Terrain;
 use std::sync::{mpsc, Arc};
 
@@ -45,6 +46,12 @@ const K_FLOWER_PINK: u16 = 13;
 const K_UNDERFERN: u16 = 14;
 const K_BAMBOO: u16 = 15;
 const K_VACOA: u16 = 16;
+const K_LAMP: u16 = 17;
+/// Premier des bâtiments, rangés dans l'ordre de [`Build::ALL`].
+const K_BUILD: u16 = 18;
+
+/// Au-delà, un bâtiment passe à sa version simplifiée.
+const BUILD_DETAIL: f32 = 2_800.0;
 
 /// Décalage horizontal d'une ombre par unité de hauteur : opposé au
 /// soleil du shader terrain (`sun_dir = (-0.4, -0.3, 0.86)`).
@@ -58,6 +65,13 @@ pub struct Collider {
     pub radius: f32,
     /// Altitude du sommet : au-dessus, on passe.
     pub top: f32,
+}
+
+/// Mur, plancher ou toit d'un bâtiment, dans l'axe des rues donc de la grille.
+#[derive(Debug, Clone, Copy)]
+pub struct SolidBox {
+    pub min: Vec3,
+    pub max: Vec3,
 }
 
 // ─── Construction de meshes ────────────────────────────────────────────
@@ -671,8 +685,13 @@ fn mesh_vacoa(detail: bool) -> SceneryMesh {
 /// Agrandissement général des arbres (1 = taille des modèles).
 const TREE_SIZE: f32 = 2.5;
 /// Part des emplacements d'arbre conservés : les arbres étant plus
-/// grands, on en garde moins pour que les bois restent aérés.
-const TREE_KEEP: f32 = 0.5;
+/// grands, on en garde moins pour que les bois restent aérés. L'île se
+/// joue beaucoup au fusil de précision : les lignes de vue priment (cf. le
+/// test `sniper_sightlines_stay_open`).
+const TREE_KEEP: f32 = 0.22;
+/// Part des emplacements gardés pour ce qui pousse entre le sol et les
+/// yeux du joueur : buissons, fougères, fanjans, bambous, vacoas.
+const UNDERGROWTH_KEEP: f32 = 0.25;
 
 fn build_kinds() -> Vec<SceneryKind> {
     let kind = |name, mesh, far, max_dist, radius| SceneryKind { name, mesh, far, max_dist, radius };
@@ -680,7 +699,7 @@ fn build_kinds() -> Vec<SceneryKind> {
     let (flam_lo, flam_hi) = ([0.36, 0.07, 0.04], [0.80, 0.24, 0.09]);
     let fern_trunk = [0.20, 0.14, 0.10];
     let palm_trunk = [0.46, 0.40, 0.32];
-    vec![
+    let mut kinds = vec![
         kind("herbe", mesh_tuft(13, 17.0, 15.0, 1.1, [0.10, 0.24, 0.07], [0.40, 0.60, 0.22], 3), None, 1150.0, 32.0),
         kind("canne", mesh_tuft(10, 46.0, 15.0, 2.0, [0.22, 0.34, 0.08], [0.62, 0.72, 0.28], 5), None, 2600.0, 130.0),
         kind("buisson", mesh_bush(1), Some((mesh_bush(0), 1300.0)), 3600.0, 60.0),
@@ -722,7 +741,14 @@ fn build_kinds() -> Vec<SceneryKind> {
         kind("fougère", mesh_underfern(), None, 1500.0, 48.0),
         kind("bambou", mesh_bamboo(true), Some((mesh_bamboo(false), 2000.0)), 7000.0, 300.0),
         kind("vacoa", mesh_vacoa(true), Some((mesh_vacoa(false), 1800.0)), 6000.0, 175.0),
-    ]
+        kind("lampadaire", crate::buildings::lamp_post(), None, 5000.0, 190.0),
+    ];
+    kinds.extend(Build::ALL.iter().map(|&b| {
+        let (near, far) = (crate::buildings::mesh(b, true), crate::buildings::mesh(b, false));
+        let radius = near.vertices.iter().map(|v| Vec3::from(v.pos).length()).fold(0.0, f32::max) + 1.0;
+        kind("bâtiment", near, Some((far, BUILD_DETAIL)), 19_000.0, radius)
+    }));
+    kinds
 }
 
 // ─── Dissémination ─────────────────────────────────────────────────────
@@ -774,10 +800,12 @@ pub enum Tier {
     Shrub,
     /// Arbres et palmiers.
     Tree,
+    /// Bâtiments et lampadaires : un site par parcelle de ville.
+    Building,
 }
 
 impl Tier {
-    pub const ALL: [Tier; 3] = [Tier::Ground, Tier::Shrub, Tier::Tree];
+    pub const ALL: [Tier; 4] = [Tier::Ground, Tier::Shrub, Tier::Tree, Tier::Building];
 
     /// Pas de la grille de sites.
     fn step(self) -> f32 {
@@ -785,6 +813,7 @@ impl Tier {
             Tier::Ground => 26.0,
             Tier::Shrub => 64.0,
             Tier::Tree => 92.0,
+            Tier::Building => LOT,
         }
     }
 
@@ -794,6 +823,7 @@ impl Tier {
             Tier::Ground => 20,
             Tier::Shrub => 32,
             Tier::Tree => 44,
+            Tier::Building => 4,
         }
     }
 
@@ -809,6 +839,7 @@ impl Tier {
             Tier::Ground => 2_700.0,
             Tier::Shrub => 6_200.0,
             Tier::Tree => 12_500.0,
+            Tier::Building => 16_000.0,
         }
     }
 
@@ -831,6 +862,8 @@ pub fn sector_key(tier: Tier, cx: i32, cy: i32) -> u64 {
 pub struct SectorContent {
     pub instances: Vec<(u16, SceneryInstance)>,
     pub colliders: Vec<Collider>,
+    /// Murs et planchers des bâtiments.
+    pub boxes: Vec<SolidBox>,
 }
 
 /// Un objet posé sur un site.
@@ -876,6 +909,15 @@ fn shadow_masses(kind: u16) -> &'static [(f32, f32, f32)] {
         K_MANGO => &[(30.0, 30.0, 0.50), (112.0, 116.0, 0.82)],
         K_BAMBOO => &[(170.0, 70.0, 0.50)],
         K_VACOA => &[(105.0, 66.0, 0.55)],
+        // Bâtiments : murs puis toiture.
+        k if k >= K_BUILD => match Build::ALL[(k - K_BUILD) as usize] {
+            Build::Hut => &[(50.0, 95.0, 0.60)],
+            Build::Shop => &[(40.0, 135.0, 0.60), (120.0, 110.0, 0.55)],
+            Build::Block => &[(60.0, 200.0, 0.62), (230.0, 180.0, 0.60), (420.0, 150.0, 0.55)],
+            Build::Tower => &[(60.0, 90.0, 0.60), (230.0, 55.0, 0.50), (410.0, 90.0, 0.55)],
+            Build::Hangar => &[(50.0, 240.0, 0.62), (170.0, 210.0, 0.60)],
+            _ => &[(50.0, 165.0, 0.60), (150.0, 130.0, 0.55)],
+        },
         _ => &[],
     }
 }
@@ -966,9 +1008,14 @@ impl Generator {
         let mut f = fbm(x * 0.00075, y * 0.00075, 211, 3);
         for &(fx, fy, r) in &self.forests {
             let d = ((x - fx).powi(2) + (y - fy).powi(2)).sqrt();
-            f = f.max(0.8 * (1.0 - smoothstep(r * 0.5, r, d)));
+            f = f.max(0.55 * (1.0 - smoothstep(r * 0.5, r, d)));
         }
-        smoothstep(0.40, 0.60, f)
+        smoothstep(0.46, 0.64, f) * (1.0 - self.clearing(x * self.scale, y * self.scale))
+    }
+
+    /// Part de la végétation haute défrichée par les villes.
+    fn clearing(&self, x: f32, y: f32) -> f32 {
+        self.terrain.source.as_ref().map_or(0.0, |island| island.towns().clearing(x, y))
     }
 
     /// Parcelles de canne : damier de champs dans les Bas.
@@ -990,16 +1037,52 @@ impl Generator {
             .any(|&(ox, oy)| self.ground(x + ox * margin, y + oy * margin).feature.unsigned_abs() > 10)
     }
 
-    /// Ce qui pousse (ou est bâti) sur le site, s'il y a quelque chose.
+    /// Parcelle `(i, j)` : son bâtiment, et le lampadaire de la rue.
+    fn lot(&self, i: i32, j: i32, mut f: impl FnMut(Placed, Option<&Lot>)) {
+        let Some(lot) = self.terrain.source.as_ref().and_then(|island| island.lot(i, j)) else { return };
+        let object = |x: f32, y: f32, z: f32, rot: [f32; 2], rgb: [u8; 3]| SceneryInstance {
+            pos: [x, y, z],
+            scale: 1.0,
+            rot,
+            phase: 0.0,
+            max_dist: 0.0,
+            tint: [rgb[0], rgb[1], rgb[2], 255],
+        };
+        // Enduits de l'île : blancs, ocres et pastels (128 = neutre).
+        const WALLS: [[u8; 3]; 10] = [
+            [128, 128, 128], [134, 117, 88], [134, 104, 78], [108, 126, 130], [132, 128, 108],
+            [113, 128, 108], [134, 112, 108], [124, 124, 130], [135, 122, 76], [104, 118, 128],
+        ];
+        let wall = match lot.build {
+            Build::Church | Build::Tower => WALLS[0],
+            _ => WALLS[(lot.tone * WALLS.len() as f32) as usize % WALLS.len()],
+        };
+        let kind = K_BUILD + lot.build as u16;
+        f(Placed { kind, inst: object(lot.x, lot.y, lot.z, lot.rot, wall), solid: None }, Some(&lot));
+        if let Some([x, y]) = lot.lamp {
+            // La crosse se penche vers la chaussée, derrière la façade.
+            let inst = object(x, y, self.ground(x, y).z, lot.rot, [128; 3]);
+            f(Placed { kind: K_LAMP, inst, solid: Some((5.0, 170.0)) }, None);
+        }
+    }
+
+    /// Ce qui pousse sur le site, s'il y a quelque chose, hors des parcelles
+    /// bâties.
     fn place(&self, tier: Tier, s: &Site, rng: &mut Rng) -> Option<Placed> {
         if s.track > 0.08 {
             return None;
         }
-        match tier {
-            Tier::Ground => self.place_ground(s, rng),
-            Tier::Shrub => self.place_shrub(s, rng),
-            Tier::Tree => self.place_tree(s, rng),
+        let (placed, margin) = match tier {
+            Tier::Ground => (self.place_ground(s, rng)?, 10.0),
+            Tier::Shrub => (self.place_shrub(s, rng)?, 50.0),
+            // (Assez loin pour que le houppier ne traverse pas le toit.)
+            Tier::Tree => (self.place_tree(s, rng)?, 150.0),
+            Tier::Building => return None,
+        };
+        if tier != Tier::Ground && rng.f() < self.clearing(s.x, s.y) {
+            return None;
         }
+        self.terrain.building_over(s.x, s.y, margin).is_none().then_some(placed)
     }
 
     fn place_ground(&self, s: &Site, rng: &mut Rng) -> Option<Placed> {
@@ -1007,20 +1090,21 @@ impl Generator {
             return None;
         }
         if self.in_cane_field(s) {
-            if rng.f() >= 0.8 {
+            if rng.f() >= 0.6 {
                 return None;
             }
-            let scale = rng.range(0.8, 1.25);
+            // (Jeune canne, à hauteur de genou : on voit par-dessus.)
+            let scale = rng.range(0.4, 0.62);
             let tint = vary(rng, 0.12);
             return Some(Placed { kind: K_CANE, inst: instance(s, rng, scale, 2.0, tint), solid: None });
         }
-        if s.alt >= 1000.0 || rng.f() >= s.veg * 0.9 {
+        if s.alt >= 1000.0 || rng.f() >= s.veg * 0.7 {
             return None;
         }
         // Sous-bois : tapis de fougères à l'ombre des massifs.
         let pick = rng.f();
-        if pick < 0.38 && s.alt > 120.0 && s.alt < 900.0 && pick < 0.38 * self.forest_at(s.x, s.y) {
-            let scale = rng.range(0.7, 1.5);
+        if pick < 0.16 && s.alt > 120.0 && s.alt < 900.0 && pick < 0.16 * self.forest_at(s.x, s.y) {
+            let scale = rng.range(0.5, 0.9);
             let tint = vary(rng, 0.15);
             return Some(Placed { kind: K_UNDERFERN, inst: instance(s, rng, scale, 1.0, tint), solid: None });
         }
@@ -1064,7 +1148,7 @@ impl Generator {
             return Some(Placed { kind: K_ROCK, inst, solid });
         }
         // Vacoas : arrière-plage, les pieds dans le sable.
-        if s.alt > 1.5 && s.alt < 45.0 && s.slope < 0.25 && s.rock < 0.4 && roll < p_rock + 0.07 {
+        if s.alt > 1.5 && s.alt < 45.0 && s.slope < 0.25 && s.rock < 0.4 && roll < p_rock + 0.07 * UNDERGROWTH_KEEP {
             let scale = rng.range(0.8, 1.5);
             let tint = vary(rng, 0.12);
             let inst = instance(s, rng, scale, 2.0, tint);
@@ -1076,7 +1160,7 @@ impl Generator {
         // Bambous : bosquets serrés dans les ravines humides des Bas.
         if s.alt > 40.0 && s.alt < 480.0 && s.veg > 0.5 && s.slope < 0.3 {
             let grove = fbm(s.x / self.scale * 0.004, s.y / self.scale * 0.004, 239, 2);
-            if grove > 0.68 && rng.f() < 0.5 {
+            if grove > 0.68 && rng.f() < 0.5 * UNDERGROWTH_KEEP {
                 let scale = rng.range(0.8, 1.35);
                 let tint = vary(rng, 0.12);
                 let inst = instance(s, rng, scale, 2.0, tint);
@@ -1086,20 +1170,20 @@ impl Generator {
         let forest = self.forest_at(s.x, s.y);
         // Fanjans : forêt humide d'altitude (Bélouve, Bébour, cirques).
         let fern_zone = smoothstep(300.0, 420.0, s.alt) * (1.0 - smoothstep(800.0, 900.0, s.alt));
-        if roll < p_rock + 0.30 * fern_zone * forest {
+        if roll < p_rock + 0.30 * fern_zone * forest * UNDERGROWTH_KEEP {
             let scale = rng.range(0.7, 1.5);
             let tint = vary(rng, 0.14);
             let inst = instance(s, rng, scale, 2.0, tint);
             return Some(Placed { kind: K_FERN, inst, solid: Some((6.0 * scale, 90.0 * scale)) });
         }
         // Buissons : sous-bois partout, dominants dans les landes des hauts.
-        let p_bush = 0.10 + 0.14 * forest + 0.30 * smoothstep(600.0, 900.0, s.alt);
+        let p_bush = (0.10 + 0.14 * forest + 0.30 * smoothstep(600.0, 900.0, s.alt)) * UNDERGROWTH_KEEP;
         if rng.f() >= p_bush {
             return None;
         }
         let high = smoothstep(650.0, 950.0, s.alt);
         let v = vary(rng, 0.18);
-        let scale = rng.range(0.6, 1.5);
+        let scale = rng.range(0.5, 1.0);
         let tint = [v[0] + 0.25 * high, v[1], v[2] - 0.08 * high];
         Some(Placed { kind: K_BUSH, inst: instance(s, rng, scale, 3.0, tint), solid: None })
     }
@@ -1178,6 +1262,15 @@ impl Generator {
     /// rectangle monde `(min, max)`.
     fn for_each_in(&self, tier: Tier, min: [f32; 2], max: [f32; 2], mut f: impl FnMut(Placed)) {
         let step = tier.step();
+        if tier == Tier::Building {
+            let cell = |v: f32| (v / step).floor() as i32;
+            for j in cell(min[1])..=cell(max[1]) {
+                for i in cell(min[0])..=cell(max[0]) {
+                    self.lot(i, j, |p, _| f(p));
+                }
+            }
+            return;
+        }
         // Le jitter déplace un site d'au plus un demi-pas.
         let lo = |v: f32| (v / step - 1.0).floor() as i32;
         let hi = |v: f32| (v / step + 1.0).ceil() as i32;
@@ -1225,7 +1318,7 @@ impl Generator {
     /// Ombres portées de tout le décor sur le rectangle `(min, max)` —
     /// cuites dans les sommets du terrain (cf. `q3_terrain::clipmap`).
     pub fn shade_stamps(&self, min: [f32; 2], max: [f32; 2]) -> Vec<[f32; 4]> {
-        self.stamps(&[Tier::Tree, Tier::Shrub], min, max)
+        self.stamps(&[Tier::Tree, Tier::Shrub, Tier::Building], min, max)
     }
 
     /// Couvert forestier `[0, 1]` en `(x, y)` — même loi que
@@ -1245,16 +1338,50 @@ impl Generator {
 
     /// Obstacles seuls du secteur `(cx, cy)` de `tier` : les mêmes que
     /// ceux de [`Self::sector`], sans préparer les objets à afficher.
-    pub fn sector_colliders(&self, tier: Tier, cx: i32, cy: i32) -> Vec<Collider> {
+    pub fn sector_colliders(&self, tier: Tier, cx: i32, cy: i32) -> SectorContent {
+        if tier == Tier::Building {
+            return self.town_sector(cx, cy);
+        }
         let n = tier.sites();
-        let mut out = Vec::new();
+        let mut out = SectorContent::default();
         for j in cy * n..(cy + 1) * n {
             for i in cx * n..(cx + 1) * n {
                 let Some((site, mut rng)) = self.site(tier, i, j) else { continue };
                 let Some(p) = self.place(tier, &site, &mut rng) else { continue };
                 if let Some((radius, height)) = p.solid {
-                    out.push(Collider { x: site.x, y: site.y, radius, top: site.z + height });
+                    out.colliders.push(Collider { x: site.x, y: site.y, radius, top: site.z + height });
                 }
+            }
+        }
+        out
+    }
+
+    /// Secteur de bâtiments : modèles et murs.
+    fn town_sector(&self, cx: i32, cy: i32) -> SectorContent {
+        let n = Tier::Building.sites();
+        let mut out = SectorContent::default();
+        for j in cy * n..(cy + 1) * n {
+            for i in cx * n..(cx + 1) * n {
+                self.lot(i, j, |p, lot| {
+                    let [x, y, z] = p.inst.pos;
+                    if let Some((radius, height)) = p.solid {
+                        out.colliders.push(Collider { x, y, radius, top: z + height });
+                    }
+                    if let Some(lot) = lot {
+                        // Quart de tour exact : les murs restent dans l'axe.
+                        let [c, s] = lot.rot;
+                        out.boxes.extend(crate::buildings::solids(lot.build).iter().map(|w| {
+                            let at = Vec3::new(x + w.center[0] * c - w.center[1] * s, y + w.center[0] * s + w.center[1] * c, z);
+                            let h = Vec3::new(
+                                w.half[0] * c.abs() + w.half[1] * s.abs(),
+                                w.half[0] * s.abs() + w.half[1] * c.abs(),
+                                0.0,
+                            );
+                            SolidBox { min: at - h + Vec3::Z * w.bottom, max: at + h + Vec3::Z * w.top }
+                        }));
+                    }
+                    out.instances.push((p.kind, p.inst));
+                });
             }
         }
         out
@@ -1262,6 +1389,9 @@ impl Generator {
 
     /// Génère le secteur `(cx, cy)` de `tier`.
     pub fn sector(&self, tier: Tier, cx: i32, cy: i32) -> SectorContent {
+        if tier == Tier::Building {
+            return self.town_sector(cx, cy);
+        }
         let size = tier.sector_size();
         let min = [cx as f32 * size, cy as f32 * size];
         let max = [min[0] + size, min[1] + size];
@@ -1282,7 +1412,7 @@ impl Generator {
         // Le décor bas pris dans l'ombre d'un arbre est assombri : sa teinte est figée dans l'instance (coût nul au
         // rendu).
         if matches!(tier, Tier::Ground | Tier::Shrub) && !out.instances.is_empty() {
-            let stamps = self.stamps(&[Tier::Tree], min, max);
+            let stamps = self.stamps(&[Tier::Tree, Tier::Building], min, max);
             for (kind, inst) in &mut out.instances {
                 if *kind == K_FERN {
                     continue;
@@ -1432,8 +1562,9 @@ mod tests {
                 assert!(!m.indices.is_empty(), "{} ({label}) est vide", k.name);
                 assert_eq!(m.indices.len() % 3, 0);
                 assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
+                // (Les bâtiments ont leur propre budget, dans `buildings`.)
                 assert!(
-                    m.indices.len() / 3 <= 340,
+                    m.indices.len() / 3 <= 340 || k.name == "bâtiment",
                     "{} ({label}) : {} triangles",
                     k.name,
                     m.indices.len() / 3
@@ -1476,6 +1607,7 @@ mod tests {
                 let c = g.sector(tier, cx, cy);
                 all.instances.extend(c.instances);
                 all.colliders.extend(c.colliders);
+                all.boxes.extend(c.boxes);
             }
         }
         all
@@ -1531,6 +1663,89 @@ mod tests {
     }
 
     /// Les espèces de détail poussent bien quelque part sur l'île.
+    /// Part des lignes de vue d'homme à homme, longues de `range`, que la
+    /// végétation laisse libres autour d'un lieu. Seules comptent celles
+    /// que le relief n'arrête pas.
+    fn clear_sightlines(g: &Generator, poi: &str, range: f32) -> f32 {
+        let p = g.terrain.pois().iter().find(|p| p.name == poi).unwrap();
+        let kinds = build_kinds();
+        // Masse opaque de chaque type entre le sol et 130 u : 70 % de
+        // l'emprise du modèle (le feuillage n'est pas plein).
+        let width = |k: u16, scale: f32, z: f32| {
+            let m = &kinds[k as usize].mesh;
+            m.vertices
+                .iter()
+                .filter(|v| (v.pos[2] * scale - z).abs() < 14.0)
+                .map(|v| (v.pos[0].powi(2) + v.pos[1].powi(2)).sqrt() * scale * 0.7)
+                .fold(0.0, f32::max)
+        };
+        let area = 1_500.0;
+        let mut masses: Vec<([f32; 3], u16, f32)> = Vec::new();
+        for (tier, tall) in [(Tier::Tree, true), (Tier::Shrub, true), (Tier::Ground, false)] {
+            let r = area + range;
+            g.for_each_in(tier, [p.x - r, p.y - r], [p.x + r, p.y + r], |o| {
+                if tall || o.kind == K_CANE || o.kind == K_UNDERFERN {
+                    masses.push((o.inst.pos, o.kind, o.inst.scale));
+                }
+            });
+        }
+        let mut rng = Rng::new(3, 5, 7);
+        let (mut open, mut total) = (0, 0);
+        for _ in 0..4_000 {
+            let (x, y) = (p.x + rng.range(-area, area), p.y + rng.range(-area, area));
+            let a = rng.range(0.0, std::f32::consts::TAU);
+            let (dx, dy) = (a.cos(), a.sin());
+            let h = |x: f32, y: f32| g.terrain.height_at(x, y);
+            let (za, zb) = (h(x, y) + 64.0, h(x + dx * range, y + dy * range) + 48.0);
+            let over = |t: f32| za + (zb - za) * t;
+            if (1..40).any(|i| {
+                let t = i as f32 / 40.0;
+                over(t) < h(x + dx * range * t, y + dy * range * t) + 4.0
+            }) {
+                continue;
+            }
+            total += 1;
+            let blocked = masses.iter().any(|&(at, k, scale)| {
+                let (ox, oy) = (at[0] - x, at[1] - y);
+                let d = ox * dx + oy * dy;
+                let off = (ox * dy - oy * dx).abs();
+                d > 30.0 && d < range - 30.0 && off < 400.0 && {
+                    let z = over(d / range) - at[2];
+                    z < kinds[k as usize].radius * scale && off < width(k, scale, z)
+                }
+            });
+            open += usize::from(!blocked);
+        }
+        open as f32 / total.max(1) as f32
+    }
+
+    /// L'île se joue au fusil de précision : à 1 500 u, la végétation
+    /// laisse libres la plupart des tirs, sauf au cœur de la grande forêt.
+    #[test]
+    fn sniper_sightlines_stay_open() {
+        let g = generator();
+        for (poi, least) in [("Cilaos", 0.70), ("Le Tampon", 0.60), ("L'Hermitage", 0.60), ("Forêt de Bélouve", 0.20)] {
+            let open = clear_sightlines(&g, poi, 1_500.0);
+            println!("{poi} : {:.0} % de tirs dégagés", open * 100.0);
+            assert!(open >= least, "{poi} : {:.0} % de tirs dégagés seulement", open * 100.0);
+        }
+    }
+
+    /// Ville bâtie : rien ne pousse dans les maisons, et l'on peut y entrer.
+    #[test]
+    fn towns_are_built_and_clear_of_plants() {
+        let g = generator();
+        for (poi, least) in [("Saint-Denis", 60), ("Hell-Bourg", 4), ("L'Hermitage", 5)] {
+            let town = around(&g, poi, Tier::Building, 6_000.0);
+            let n = town.instances.iter().filter(|(k, _)| *k >= K_BUILD).count();
+            println!("{poi} : {n} bâtiments, {} murs", town.boxes.len());
+            assert!(n >= least && town.boxes.len() > n * 20, "{poi} : {n} bâtiments");
+            assert!(town.boxes.iter().all(|b| b.min.cmplt(b.max).all()));
+        }
+        let trees = around(&g, "Saint-Denis", Tier::Tree, 4_000.0);
+        assert!(trees.colliders.iter().all(|c| g.terrain.building_over(c.x, c.y, 149.0).is_none()));
+    }
+
     #[test]
     fn detail_species_grow_somewhere() {
         let g = generator();

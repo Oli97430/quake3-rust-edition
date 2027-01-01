@@ -163,3 +163,10 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // viewmodels si leur material pointe sur une pass blend-first.
     return vec4<f32>(final_rgb, max(albedo.a, inst.color.a));
 }
+
+// Flammes et halos (`blendFunc add`) : leur propre lumière, ajoutée à l'image.
+@fragment
+fn fs_glow(in: VOut) -> @location(0) vec4<f32> {
+    let albedo = textureSample(diffuse_tex, diffuse_smp, in.uv);
+    return vec4<f32>(albedo.rgb * inst.color.rgb * inst.color.a * 1.5, 1.0);
+}

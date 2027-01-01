@@ -315,7 +315,9 @@ const SELF_KNOCKBACK_BOOST: f32 = 2.0;
 /// Distance max joueur ↔ pickup pour le ramassage. 30 u correspond
 /// à ITEM_RADIUS dans `g_items.c` Q3 — tient compte du player hull
 /// (15 u demi-largeur) + un peu de marge pour ramasser en passant à côté.
-const PICKUP_RADIUS: f32 = 30.0;
+const PICKUP_RADIUS: f32 = 36.0;
+/// Écart vertical maximal (mêmes portées que chez le client).
+const PICKUP_VERT_REACH: f32 = 72.0;
 
 /// État d'un joueur connecté, vu côté serveur.
 pub struct ServerSlot {
@@ -327,6 +329,8 @@ pub struct ServerSlot {
     pub br_clock: f32,
     pub use_held: bool,
     pub br_out: bool,
+    /// Prochain instant où une zone de dégâts peut blesser ce joueur.
+    pub next_hurt_at: Option<Instant>,
     pub addr: SocketAddr,
     pub slot_id: u8,
     pub name: String,
@@ -497,6 +501,7 @@ impl ServerSlot {
             br_clock: 0.0,
             use_held: false,
             br_out: false,
+            next_hurt_at: None,
             powerups: 0,
             powerup_until: [None; POWERUP_COUNT],
             regen_accum: 0.0,
@@ -691,9 +696,9 @@ const AMMO_COST: [i16; 10] = [
 ];
 
 /// Type de pickup serveur. Sous-ensemble des items Q3 implémentés en v1 :
-/// santé, armor, powerups, et munitions. Les armes elles-mêmes sont
-/// ignorées en v1 (loadout permanent : tu peux *utiliser* toutes les
-/// armes que tu as des munitions pour, sans les "ramasser" individuellement).
+/// santé, armor, powerups, munitions et armes. Le serveur ne retient pas
+/// quelles armes un joueur possède (c'est le client) : il compte les
+/// munitions, et on ne tire pas sans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServerPickupKind {
     HealthSmall,
@@ -717,6 +722,8 @@ enum ServerPickupKind {
     AmmoSlugs,
     AmmoCells,
     AmmoBfg,
+    /// Arme posée au sol (emplacement 1 à 9) : donne ses munitions de départ.
+    Weapon(u8),
 }
 
 /// Durées canoniques Q3 des powerups (secondes).
@@ -760,6 +767,15 @@ impl ServerPickupKind {
             "ammo_slugs" => Self::AmmoSlugs,
             "ammo_cells" => Self::AmmoCells,
             "ammo_bfg" => Self::AmmoBfg,
+            "weapon_gauntlet" => Self::Weapon(WEAPON_SLOT_GAUNTLET),
+            "weapon_machinegun" => Self::Weapon(WEAPON_SLOT_MACHINEGUN),
+            "weapon_shotgun" => Self::Weapon(WEAPON_SLOT_SHOTGUN),
+            "weapon_grenadelauncher" => Self::Weapon(WEAPON_SLOT_GRENADE),
+            "weapon_rocketlauncher" => Self::Weapon(WEAPON_SLOT_ROCKET),
+            "weapon_lightning" => Self::Weapon(WEAPON_SLOT_LIGHTNING),
+            "weapon_railgun" => Self::Weapon(WEAPON_SLOT_RAILGUN),
+            "weapon_plasmagun" => Self::Weapon(WEAPON_SLOT_PLASMA),
+            "weapon_bfg" => Self::Weapon(WEAPON_SLOT_BFG),
             _ => return None,
         })
     }
@@ -785,6 +801,7 @@ impl ServerPickupKind {
             | Self::AmmoSlugs
             | Self::AmmoCells
             | Self::AmmoBfg => 30.0,
+            Self::Weapon(_) => 5.0,
             _ => 30.0,
         }
     }
@@ -801,8 +818,20 @@ impl ServerPickupKind {
             Self::AmmoSlugs => (WEAPON_SLOT_RAILGUN as usize, 10),
             Self::AmmoCells => (WEAPON_SLOT_PLASMA as usize, 30),
             Self::AmmoBfg => (WEAPON_SLOT_BFG as usize, 15),
+            Self::Weapon(slot) => (slot as usize, crate::app::weapon_starting_ammo(slot)),
             _ => return None,
         })
+    }
+
+    /// `true` si l'objet apporte quelque chose au joueur : sinon il reste au
+    /// sol (soin à pleine santé, munitions déjà au maximum).
+    fn useful(self, slot: &ServerSlot) -> bool {
+        match self {
+            Self::HealthSmall | Self::HealthMega => slot.health < 200,
+            Self::HealthMed | Self::HealthLarge => slot.health < 100,
+            Self::ArmorShard | Self::ArmorCombat | Self::ArmorBody => slot.armor < 200,
+            other => other.ammo_grant().map_or(true, |(w, _)| slot.ammo[w] < MAX_AMMO[w]),
+        }
     }
 
     /// Bit `powerup_flags::*` correspondant, `None` pour les pickups
@@ -1122,11 +1151,12 @@ pub fn br_ring_for(info: &q3_net::BrMatchInfo, terrain: &std::sync::Arc<q3_terra
     q3_terrain::br::RingShrink::in_zone(phases, center, info.seed, move |x, y| br_walkable(&land, x, y))
 }
 
-/// Terre ferme praticable (hors mer, pente modérée) — critère des
+/// Terre ferme praticable (hors mer et bâtiments, pente modérée) — critère des
 /// centres d'anneau.
 pub fn br_walkable(terrain: &q3_terrain::Terrain, x: f32, y: f32) -> bool {
     terrain.height_at(x, y) > terrain.meta.water_level + 3.0
         && terrain.normal_at(x, y).z >= q3_game::movement::TERRAIN_MAX_WALK_SLOPE + 0.08
+        && terrain.building_over(x, y, 90.0).is_none()
 }
 
 pub struct ServerState {
@@ -1193,6 +1223,10 @@ pub struct ServerState {
     /// `true` une fois que `pickups` a été initialisé. Évite la
     /// re-construction à chaque tick.
     pickups_loaded: bool,
+    /// Propulseurs, téléporteurs et pièges de l'arène (chargés avec les objets).
+    triggers: crate::triggers::MapTriggers,
+    /// Prochaine répétition de l'annonce de début ou de fin de partie.
+    announce_at: Option<Instant>,
     /// `Instant` de début du match courant. Sert au calcul du temps
     /// restant pour le timelimit. Reset à chaque restart d'intermission.
     match_started_at: Instant,
@@ -1255,6 +1289,8 @@ impl ServerState {
             pending_events: Vec::new(),
             pickups: Vec::new(),
             pickups_loaded: false,
+            triggers: Default::default(),
+            announce_at: None,
             terrain: None,
             terrain_spawns: Vec::new(),
             solids: std::sync::Arc::default(),
@@ -1380,6 +1416,7 @@ impl ServerState {
         if !self.pickups_loaded {
             if let Some(w) = world {
                 self.load_pickups_from_world(w);
+                self.triggers = crate::triggers::MapTriggers::from_world(w, PhysicsParams::default().gravity);
                 self.pickups_loaded = true;
             }
         }
@@ -1388,6 +1425,9 @@ impl ServerState {
         //        depuis le world si dispo, sinon on respawn à l'endroit
         //        de la mort.
         self.tick_respawns(world);
+
+        // Vide, lave et pièges de l'arène.
+        self.tick_hurt_zones();
 
         // 2.quater. Pickups : detect ramassage + respawn.
         self.tick_pickups();
@@ -1971,6 +2011,17 @@ impl ServerState {
     /// Match scheduler : détecte la fin du match (fraglimit ou timelimit),
     /// gère l'intermission de `INTERMISSION_DURATION_SEC`, puis relance.
     fn tick_match(&mut self) {
+        // Début et fin de partie répétés chaque seconde : un paquet perdu, ou
+        // un client encore en chargement, ne reste pas sur l'ancien écran.
+        let now = Instant::now();
+        if self.announce_at.is_some_and(|t| now >= t) {
+            let (event, again) = match self.match_winner {
+                Some(winner) => (ServerEvent::MatchEnded { winner }, true),
+                None => (ServerEvent::MatchStarted, self.match_started_at.elapsed().as_secs_f32() < 3.0),
+            };
+            self.pending_events.push(event);
+            self.announce_at = again.then(|| now + Duration::from_secs(1));
+        }
         let now = Instant::now();
 
         // Si on est en intermission, vérifie le délai de restart.
@@ -2067,6 +2118,7 @@ impl ServerState {
         );
         self.pending_events
             .push(ServerEvent::MatchEnded { winner });
+        self.announce_at = Some(Instant::now() + Duration::from_secs(1));
     }
 
     /// Restart le match : reset frags / deaths / health de tous les slots,
@@ -2128,6 +2180,7 @@ impl ServerState {
         self.ctf_red_caps = 0;
         self.ctf_blue_caps = 0;
         self.pending_events.push(ServerEvent::MatchStarted);
+        self.announce_at = Some(Instant::now() + Duration::from_secs(1));
     }
 
     /// **CTF tick** — appelé chaque frame en mode CTF. Gère le pickup
@@ -2276,9 +2329,9 @@ impl ServerState {
         // l'identité d'un pickup même si l'un des deux côtés filtre
         // différemment (asset manquant, classname inconnu).
         for (i, ent) in world.entities.iter().enumerate() {
+            use q3_game::EntityKind::{ItemAmmo, ItemArmor, ItemHealth, ItemPowerup, ItemWeapon};
             let classname = match &ent.kind {
-                q3_game::EntityKind::ItemHealth(n) => n.as_str(),
-                q3_game::EntityKind::ItemArmor(n) => n.as_str(),
+                ItemHealth(n) | ItemArmor(n) | ItemAmmo(n) | ItemPowerup(n) | ItemWeapon(n) => n.as_str(),
                 _ => continue,
             };
             let Some(kind) = ServerPickupKind::from_classname(classname) else {
@@ -2293,7 +2346,7 @@ impl ServerState {
             });
         }
         info!(
-            "net/server: {} pickups (santé/armor) chargés depuis la map",
+            "net/server: {} objets chargés depuis la map",
             self.pickups.len()
         );
     }
@@ -2327,8 +2380,9 @@ impl ServerState {
                 if !p.available {
                     continue;
                 }
-                let dist_sq = (p.origin - player_pos).length_squared();
-                if dist_sq < radius_sq {
+                let gap = p.origin - player_pos;
+                let touching = gap.truncate().length_squared() < radius_sq && gap.z.abs() < PICKUP_VERT_REACH;
+                if touching && p.kind.useful(slot) {
                     p.kind.apply(slot, now);
                     p.available = false;
                     p.respawn_at = Some(
@@ -2360,6 +2414,7 @@ impl ServerState {
                         | ServerPickupKind::AmmoSlugs
                         | ServerPickupKind::AmmoCells
                         | ServerPickupKind::AmmoBfg => sound_id::PICKUP_AMMO,
+                        ServerPickupKind::Weapon(_) => sound_id::PICKUP_WEAPON,
                     };
                     self.pending_events.push(ServerEvent::Sound {
                         id: sid,
@@ -2784,6 +2839,42 @@ impl ServerState {
         damage: i32,
         weapon: u8,
     ) {
+        self.deal_damage_from(victim_slot_id, killer_slot_id, damage, weapon, false);
+    }
+
+    /// Zones de dégâts de l'arène : le décor tue, sans donner de point.
+    fn tick_hurt_zones(&mut self) {
+        if self.triggers.hurts.is_empty() || self.match_winner.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let mut hits: Vec<(u8, crate::triggers::Hurt)> = Vec::new();
+        for s in self.slots.values_mut().filter(|s| s.health > 0 && !s.spectator) {
+            if s.next_hurt_at.is_some_and(|t| now < t) {
+                continue;
+            }
+            let Some(zone) = self.triggers.hurt_at(s.player.origin) else { continue };
+            if s.powerups & powerup_flags::BATTLE_SUIT != 0 && !zone.no_protection {
+                continue;
+            }
+            s.next_hurt_at = Some(now + Duration::from_secs_f32(zone.interval));
+            hits.push((s.slot_id, *zone));
+        }
+        for (id, zone) in hits {
+            self.deal_damage_from(id, id, zone.damage, zone.cause, zone.no_protection);
+        }
+    }
+
+    /// Inflige des dégâts et annonce la mort éventuelle. `pierce` : l'armure
+    /// n'absorbe rien.
+    fn deal_damage_from(
+        &mut self,
+        victim_slot_id: u8,
+        killer_slot_id: u8,
+        damage: i32,
+        weapon: u8,
+        pierce: bool,
+    ) {
         // Détecte la pré-mort pour ne pas double-emit.
         let was_alive = self
             .slots
@@ -2791,7 +2882,7 @@ impl ServerState {
             .find(|s| s.slot_id == victim_slot_id)
             .map(|s| s.health > 0)
             .unwrap_or(false);
-        self.deal_damage(victim_slot_id, killer_slot_id, damage);
+        self.deal_damage_through(victim_slot_id, killer_slot_id, damage, pierce);
         let now_dead = self
             .slots
             .values()
@@ -2843,6 +2934,7 @@ impl ServerState {
                 }
                 self.match_winner = None;
                 self.intermission_until = None;
+                self.announce_at = None;
                 Some(BrServer {
                     info,
                     ring,
@@ -2999,7 +3091,7 @@ impl ServerState {
             .map(|s| s.slot_id)
             .collect();
         for id in outside {
-            self.deal_damage(id, id, whole as i32);
+            self.deal_damage_through(id, id, whole as i32, true);
         }
     }
 
@@ -3008,7 +3100,14 @@ impl ServerState {
     /// Suicide (`killer == victim`) → frag −1. Kill normal → frag +1
     /// pour le tueur. Si la victime était déjà morte ou invincible,
     /// no-op silencieux.
+    #[cfg(test)]
     fn deal_damage(&mut self, victim_slot_id: u8, killer_slot_id: u8, damage: i32) {
+        self.deal_damage_through(victim_slot_id, killer_slot_id, damage, false);
+    }
+
+    /// Dégâts bruts. L'armure en absorbe la moitié, comme en solo, sauf si
+    /// `pierce` (tempête, vide).
+    fn deal_damage_through(&mut self, victim_slot_id: u8, killer_slot_id: u8, damage: i32, pierce: bool) {
         let now = Instant::now();
         // Friendly-fire gate (TDM uniquement) : same-team + FF off
         // → on annule. On exclut le suicide (killer == victim) qui
@@ -3059,6 +3158,9 @@ impl ServerState {
                     return;
                 }
             }
+            let absorbed = if pierce { 0 } else { (damage / 2).min(victim.armor.max(0) as i32) };
+            victim.armor -= absorbed as i16;
+            let damage = (damage - absorbed).min(i16::MAX as i32);
             victim.health = victim.health.saturating_sub(damage as i16);
             if victim.health <= 0 {
                 victim.deaths = victim.deaths.saturating_add(1);
@@ -3280,6 +3382,10 @@ fn apply_client_packet(
             // quand même (le corps retombe, l'acquittement avance).
             if slot.health <= 0 && !slot.spectator {
                 cmd = cmd.idle();
+            }
+            // Spectateur : il vole, mais ne tire pas et ne touche à rien.
+            if slot.spectator {
+                cmd.buttons &= !(buttons::FIRE | buttons::USE);
             }
             if cmd.buttons & buttons::FIRE != 0 {
                 let now = Instant::now();
@@ -3529,7 +3635,11 @@ fn apply_client_packet(
                     }
                 }
             }
+            let from = slot.player.origin;
             apply_one_usercmd(slot, cmd, ground, params, state.br.as_mut());
+            if world.is_some() && slot.health > 0 && !slot.spectator && state.triggers.carry(&mut slot.player, from) {
+                debug!("net/server: slot {} emporté de {from:?}, vitesse {:?}", slot.slot_id, slot.player.velocity);
+            }
             slot.last_cmd_applied = cmd.cmd_number;
             slot.weapon = cmd.weapon;
         }
@@ -3712,7 +3822,8 @@ fn apply_one_usercmd(
                 sky.ride(slot.br_clock);
             }
             let o = slot.player.origin;
-            let floor = terrain.height_at(o.x, o.y).max(terrain.meta.water_level - 30.0) + 24.0;
+            let roof = solids.support(o - Vec3::Z * 24.0);
+            let floor = terrain.height_at(o.x, o.y).max(terrain.meta.water_level - 30.0).max(roof) + 24.0;
             let controls = crate::skydive::Controls {
                 forward,
                 side,
@@ -3753,7 +3864,7 @@ fn apply_one_usercmd(
             };
             let before = v.pos;
             v.step(drive, |x, y| terrain.height_at(x, y), terrain.meta.water_level, dt);
-            v.collide(before, |hull, vel| solids.push_out(hull, vel), dt);
+            v.collide(before, |hull, vel| solids.push_out_hull(hull, vel), dt);
             slot.player.origin = v.pos + Vec3::Z * 40.0;
             slot.player.velocity = v.heading() * v.speed;
             slot.player.on_ground = true;
@@ -3794,13 +3905,21 @@ fn apply_one_usercmd(
     let prev_origin = slot.player.origin;
     match ground {
         Ground::Bsp(collision) => slot.player.tick_collide(move_cmd, params, collision),
-        Ground::Terrain(terrain, _) => slot.player.tick_terrain(move_cmd, params, terrain),
+        Ground::Terrain(terrain, solids) => {
+            slot.player.tick_terrain(move_cmd, params, terrain, |feet| solids.support(feet))
+        }
     }
     // **Anti-cheat teleport detection** — si le pmove a déplacé le
     // joueur de plus que `MAX_TELEPORT_SPEED * dt`, on suspecte un
     // input forgé (UserCmd avec axes anormalement gros) ou un bug
     // physique exploitable.  On annule le déplacement et logue.
-    let displaced = (slot.player.origin - prev_origin).length();
+    // (Être reposé sur le sol, en montant, n'est pas une triche : l'annuler
+    // laisserait le joueur coincé dessous.)
+    let mut moved = slot.player.origin - prev_origin;
+    if slot.player.on_ground && moved.z > 0.0 {
+        moved.z = 0.0;
+    }
+    let displaced = moved.length();
     let max_displace = MAX_TELEPORT_SPEED * dt.max(0.001);
     if displaced > max_displace {
         tracing::warn!(
@@ -4466,6 +4585,85 @@ mod tests {
             assert!(c.packets_in > 20, "client {i} : {} paquets reçus", c.packets_in);
             assert_eq!(c.deltas_dropped, 0, "client {i}");
         }
+    }
+
+    /// Tomber dans le vide tue, sans armure qui tienne, et l'annonce une fois.
+    #[test]
+    fn the_void_kills_once() {
+        let (mut state, [a, b], _) = island_duel();
+        let zone = crate::triggers::player_hull(state.slots[&a].player.origin);
+        state.slots.get_mut(&b).unwrap().player.origin += Vec3::X * 500.0;
+        let cause = q3_net::world_kill::VOID;
+        state.triggers.hurts.push(crate::triggers::Hurt { bounds: zone, damage: 1000, interval: 0.1, no_protection: true, cause });
+        for s in state.slots.values_mut() {
+            s.armor = 200;
+            s.invul_until = None;
+        }
+        state.pending_events.clear();
+        for _ in 0..5 {
+            state.tick_hurt_zones();
+        }
+        assert!(state.slots[&a].health <= 0);
+        assert_eq!((state.slots[&a].deaths, state.slots[&b].health), (1, 100));
+        let kills = state.pending_events.iter().filter(|e| matches!(e, ServerEvent::PlayerKilled { weapon, .. } if *weapon == cause));
+        assert_eq!(kills.count(), 1);
+    }
+
+    /// La fin de partie est répétée : un client en chargement la reçoit.
+    #[test]
+    fn match_end_is_announced_again() {
+        let (mut state, _, _) = island_duel();
+        state.end_match(1);
+        state.pending_events.clear();
+        state.tick_match();
+        assert!(state.pending_events.is_empty(), "pas à chaque image");
+        state.announce_at = Some(Instant::now());
+        state.tick_match();
+        assert!(matches!(state.pending_events[..], [ServerEvent::MatchEnded { winner: 1 }]));
+        assert!(state.announce_at.is_some());
+    }
+
+    /// L'armure absorbe la moitié des coups ; un objet inutile reste au sol.
+    #[test]
+    fn armor_absorbs_and_weapons_give_ammo() {
+        let (mut state, [a, b], _) = island_duel();
+        for s in state.slots.values_mut() {
+            s.armor = 30;
+            s.invul_until = None;
+        }
+        let (ia, ib) = (state.slots[&a].slot_id, state.slots[&b].slot_id);
+        state.deal_damage(ia, ib, 40);
+        assert_eq!((state.slots[&a].health, state.slots[&a].armor), (80, 10));
+        state.slots.get_mut(&b).unwrap().player.origin += Vec3::X * 500.0;
+        let origin = state.slots[&a].player.origin;
+        for (id, name) in ["weapon_rocketlauncher", "ammo_rockets", "item_health"].into_iter().enumerate() {
+            let kind = ServerPickupKind::from_classname(name).unwrap();
+            state.pickups.push(ServerPickup { id: id as u16, origin, kind, available: true, respawn_at: None });
+        }
+        state.tick_pickups();
+        let s = &state.slots[&a];
+        assert_eq!(s.ammo[WEAPON_SLOT_ROCKET as usize], crate::app::weapon_starting_ammo(WEAPON_SLOT_ROCKET) + 5);
+        assert!(s.ammo[WEAPON_SLOT_ROCKET as usize] > 5);
+        assert_eq!(s.health, 100);
+        assert!(!ServerPickupKind::HealthMed.useful(s));
+    }
+
+    /// Un spectateur vole librement mais ne blesse personne.
+    #[test]
+    fn spectators_fly_but_cannot_fire() {
+        let (mut state, [shooter, target], _) = island_duel();
+        state.slots.get_mut(&shooter).unwrap().spectator = true;
+        let from = state.slots[&shooter].player.origin;
+        for k in 1..20 {
+            let mut cmd = br_cmd(k, 1.0, buttons::FIRE | buttons::USE);
+            cmd.view_pitch = 0;
+            state.slots.get_mut(&shooter).unwrap().cmd_budget_ms = 1000.0;
+            let pkt = ClientPacket { server_time_ack: 0, cmds: vec![cmd] };
+            apply_client_packet(&mut state, shooter, pkt, None);
+        }
+        assert_eq!(state.slots[&target].health, 100, "touché par un spectateur");
+        assert!(state.slots[&shooter].last_fire_at.is_none());
+        assert!((state.slots[&shooter].player.origin - from).length() > 1.0, "vol libre conservé");
     }
 
     /// Un relief entre le tireur et la cible arrête la roquette.

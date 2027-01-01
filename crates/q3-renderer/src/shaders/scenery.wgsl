@@ -95,6 +95,7 @@ struct VsOut {
     // Normale horizontale dans le repère de l'objet : sur une palme, elle
     // pointe de la nervure vers le bord (nulle sur la nervure).
     @location(8) side: vec2<f32>,
+    @location(9) nz: f32,
 };
 
 // Position monde d'un sommet : échelle (avec fondu de distance),
@@ -140,6 +141,7 @@ fn scenery_vertex(in: VsIn) -> VsOut {
     out.local = in.pos_sway.xyz * in.origin_scale.w + vec3<f32>(in.rot_phase_dist.z * 37.0, in.rot_phase_dist.z * 11.0, 0.0);
     out.world = world;
     out.side = in.normal.xy;
+    out.nz = in.normal.z;
     out.info = vec2<f32>(in.color.a, distance(world, camera.view_pos.xyz));
     out.normal = vec3<f32>(
         in.normal.x * c - in.normal.y * s,
@@ -148,13 +150,17 @@ fn scenery_vertex(in: VsIn) -> VsOut {
     );
     // Couleurs de sommet et teintes sont saisies en valeurs « écran »
     // (sRGB) ; l'éclairage se fait en linéaire.
-    out.color = pow(in.color.rgb * in.tint.rgb * 2.0, vec3<f32>(2.2));
+    // (Bâtiments : seul l'enduit prend la teinte de la maison.)
+    let built = in.color.a < 0.36;
+    let tint = select(in.tint.rgb * 2.0, vec3<f32>(1.0), built && in.color.a < 0.31);
+    out.color = pow(in.color.rgb * tint, vec3<f32>(2.2));
     let sun = atmo_sun(camera.time_info, params.sun_dir.xyz);
     // Ombre des arbres voisins (et de l'objet sur lui-même), près de la
     // caméra seulement.
     out.sunlit = 1.0;
     let dyn_w = sun_shadow_weight(world, camera.view_pos.xyz, sun.z);
-    if (dyn_w > 0.0) {
+    // (Grands murs : l'ombre se calcule au pixel, dans `fs_main`.)
+    if (dyn_w > 0.0 && !built) {
         let sc = sun_shadow.view_proj * vec4<f32>(world + out.normal * 6.0, 1.0);
         let vis = textureSampleCompareLevel(
             shadow_map, shadow_cmp, sc.xy * vec2<f32>(0.5, -0.5) + 0.5, sc.z - 14.0 / 60000.0,
@@ -221,16 +227,20 @@ fn vs_plain(in: VsIn) -> VsPlain {
     return out;
 }
 
+// Décor végétal : le sol et les feuilles voisines renvoient une lumière
+// verte et chaude sur les troncs et le dessous des houppiers.
 // Éclairage commun : hémisphère + soleil en demi-Lambert + contre-jour.
 // `spec` = reflet du soleil déjà calculé (0 si la matière n'en a pas).
 fn scenery_light(albedo: vec3<f32>, n: vec3<f32>, occl: f32, sunlit: f32, glow: f32, spec: f32) -> vec3<f32> {
+    return scenery_light_over(vec3<f32>(0.26, 0.30, 0.14), albedo, n, occl, sunlit, glow, spec);
+}
+
+// `ground_amb` = lumière renvoyée d'en dessous.
+fn scenery_light_over(ground_amb: vec3<f32>, albedo: vec3<f32>, n: vec3<f32>, occl: f32, sunlit: f32, glow: f32, spec: f32) -> vec3<f32> {
     let l = atmo_sun(camera.time_info, params.sun_dir.xyz);
     // Demi-Lambert : le feuillage à contre-jour ne tombe pas au noir.
     let wrap = clamp((dot(n, l) + 0.35) / 1.35, 0.0, 1.0);
     let sky_amb = vec3<f32>(0.40, 0.55, 0.70);
-    // Lumière renvoyée par le sol et les feuilles voisines : verte et
-    // chaude, elle éclaire les troncs et le dessous des houppiers.
-    let ground_amb = vec3<f32>(0.26, 0.30, 0.14);
     let hemi = mix(ground_amb, sky_amb, clamp(n.z * 0.5 + 0.5, 0.0, 1.0));
     let sun_col = atmo_sun_color(l.z);
     let lit = albedo * (hemi * atmo_ambient(l.z) * 0.95 * occl + sun_col * wrap * 0.85 * sunlit * (0.6 + 0.4 * occl))
@@ -248,6 +258,113 @@ fn fs_plain(in: VsPlain, @builtin(front_facing) front: bool) -> @location(0) vec
     }
     let col = scenery_light(in.color, n, 1.0, in.sunlit, in.glow, 0.0);
     return vec4<f32>(col * in.veil.a + in.veil.rgb, 1.0);
+}
+
+// ─── Bâtiments ─────────────────────────────────────────────────────
+// Matières sous 0,36 (cf. `q3-engine/src/buildings.rs`) : enduit 84,
+// peinture 74, tôle 64, bois 54, verre 44, béton 34, lampe 24 (sur 255).
+// `n` est la normale monde, `in.side` la normale dans le repère du bâtiment.
+fn building_color(in: VsOut, n0: vec3<f32>, front: bool) -> vec3<f32> {
+    let code = in.info.x * 255.0;
+    let dist = in.info.y;
+    let p = in.local;
+    let sun = atmo_sun(camera.time_info, params.sun_dir.xyz);
+    let night = 1.0 - smoothstep(-0.04, 0.16, sun.z);
+    let v = normalize(camera.view_pos.xyz - in.world);
+    var n = n0;
+    var ln = vec3<f32>(in.side, in.nz);
+    if (!front) { ln = -ln; }
+    let fine = 1.0 - smoothstep(700.0, 2000.0, dist);
+    var albedo = in.color;
+    var occl = 1.0;
+    var gloss = 0.0;
+    var power = 24.0;
+    var emit = vec3<f32>(0.0);
+    // Abscisse le long du mur, pour les motifs verticaux.
+    let along = select(p.x, p.y, abs(ln.x) > abs(ln.y));
+
+    if (code > 79.0) {
+        // ── Enduit : taloché, coulures sous les bords, pied humide.
+        let big = mat_tex(p, 46.0, dist);
+        let grain = mat_tex(p, 2.4, dist);
+        albedo = albedo * (0.86 + 0.28 * big.r) * mix(1.0, 0.90 + 0.20 * grain.r, fine);
+        let drip = textureSampleLevel(noise_tex, noise_samp, vec2<f32>(along * 0.019, p.z * 0.0016), log2(max(dist * 0.0012 * 4.9, 1.0)));
+        albedo = albedo * (1.0 - 0.17 * smoothstep(0.58, 0.86, drip.g) * (1.0 - abs(ln.z)));
+        let foot = (1.0 - smoothstep(0.0, 34.0, p.z + (big.g - 0.5) * 30.0)) * (1.0 - abs(ln.z));
+        albedo = mix(albedo, albedo * vec3<f32>(0.52, 0.47, 0.38), foot * 0.6);
+        n = normalize(n + (grain.gba - 0.5) * 0.22 * fine);
+    } else if (code > 69.0) {
+        // ── Peinture : lisse, à peine usée.
+        let wear = mat_tex(p, 18.0, dist);
+        albedo = albedo * (0.90 + 0.20 * wear.r);
+        gloss = 0.10;
+    } else if (code > 59.0) {
+        // ── Tôle ondulée : ondes dans le sens de la pente, rouille, joints.
+        var across = select(p.y, p.x, abs(ln.y) > abs(ln.x));
+        var dir = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(ln.y) > abs(ln.x));
+        let wave = across / 7.0 * 6.2831853;
+        let ribs = 1.0 - smoothstep(500.0, 1500.0, dist);
+        // Direction monde des ondes : rotation de l'instance, retrouvée
+        // par les dérivées de la position.
+        let slope = cos(wave) * 0.55 * ribs;
+        let dx = dpdx(in.world); let dy = dpdy(in.world);
+        let ax = dpdx(dot(p, dir)); let ay = dpdy(dot(p, dir));
+        let t = (dx * ax + dy * ay) / max(ax * ax + ay * ay, 1e-6);
+        let tang = t - n * dot(t, n);
+        if (dot(tang, tang) > 1e-6) { n = normalize(n - normalize(tang) * slope); }
+        occl = 1.0 - 0.28 * ribs * (0.5 - 0.5 * sin(wave));
+        let rust = mat_tex(p, 26.0, dist);
+        let spots = smoothstep(0.58, 0.78, rust.r * 0.7 + rust.g * 0.3);
+        albedo = albedo * (0.82 + 0.36 * rust.b);
+        albedo = mix(albedo, vec3<f32>(0.17, 0.065, 0.025), spots * 0.65);
+        gloss = 0.30 * (1.0 - spots);
+        power = 32.0;
+    } else if (code > 49.0) {
+        // ── Bois : planches et veines.
+        let w = select(p.z, along, abs(ln.z) > 0.5) / 11.0;
+        let board = abs(fract(w) - 0.5) * 2.0;
+        let id = atmo_hash(vec2<f32>(floor(w), 3.0));
+        let vein = textureSampleLevel(noise_tex, noise_samp, vec2<f32>((p.x + p.y) * 0.004 + id, w * 0.35), 0.0);
+        albedo = albedo * mix(1.0, (0.78 + 0.30 * id) * (0.78 + 0.44 * vein.r), fine);
+        let joint = smoothstep(0.90, 0.99, board) * fine;
+        albedo = albedo * (1.0 - 0.6 * joint);
+        occl = 1.0 - 0.4 * joint;
+    } else if (code > 39.0) {
+        // ── Verre : reflet du ciel ; la nuit, une pièce sur deux est allumée.
+        let r = reflect(-v, n);
+        let sky = mix(vec3<f32>(0.20, 0.24, 0.20), vec3<f32>(0.42, 0.62, 0.86), smoothstep(-0.1, 0.5, r.z));
+        let fresnel = 0.16 + 0.84 * pow(1.0 - clamp(abs(dot(n, v)), 0.0, 1.0), 4.0);
+        albedo = albedo * 0.16;
+        emit = sky * fresnel * atmo_ambient(sun.z) * 0.9;
+        let room = atmo_hash(floor(in.world.xy / 90.0) + floor(in.world.z / 124.0) * 7.0);
+        emit = emit + vec3<f32>(1.0, 0.62, 0.26) * (night * step(0.48, room) * (0.45 + 0.5 * room));
+        gloss = 1.2;
+        power = 180.0;
+    } else if (code > 29.0) {
+        // ── Béton : nuages, grain, mousse sur les dessus.
+        let big = mat_tex(p, 34.0, dist);
+        let grain = mat_tex(p, 1.9, dist);
+        albedo = albedo * (0.76 + 0.48 * big.r) * mix(1.0, 0.84 + 0.32 * grain.r, fine);
+        albedo = mix(albedo, vec3<f32>(0.10, 0.12, 0.06), smoothstep(0.62, 0.82, big.g) * 0.35);
+    } else {
+        // ── Lampe : éteinte en plein jour.
+        emit = albedo * (0.10 + 3.2 * night);
+    }
+
+    var sunlit = in.sunlit;
+    let dyn_w = sun_shadow_weight(in.world, camera.view_pos.xyz, sun.z);
+    if (dyn_w > 0.0) {
+        sunlit = sunlit * mix(1.0, sun_visibility(in.world + n0 * 3.0, 5.0), dyn_w);
+    }
+    // Sous un toit, le ciel n'éclaire presque plus les plafonds.
+    occl = occl * mix(1.0, 0.72, smoothstep(0.4, 1.0, -n0.z));
+    var spec = 0.0;
+    if (gloss > 0.0) {
+        spec = pow(max(dot(n, normalize(sun + v)), 0.0), power) * gloss;
+    }
+    // (Planchers et murs renvoient une lumière neutre, pas celle de l'herbe.)
+    let col = scenery_light_over(vec3<f32>(0.40, 0.37, 0.32), albedo, n, occl, sunlit, 0.0, spec) + emit;
+    return col * in.veil.a + in.veil.rgb;
 }
 
 // ─── Matières ──────────────────────────────────────────────────────
@@ -315,6 +432,9 @@ fn fs_far(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     if (!front) {
         n = -n;
     }
+    if (in.info.x < 0.36) {
+        return vec4<f32>(building_color(in, n, front), 1.0);
+    }
     let s = surf_coarse(in, n, front);
     let col = scenery_light(s.albedo, n, s.occl, in.sunlit, in.glow, 0.0);
     return vec4<f32>(col * in.veil.a + in.veil.rgb, 1.0);
@@ -354,6 +474,9 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     // Feuilles et brins sont à double face.
     if (!front) {
         n = -n;
+    }
+    if (mat < 0.36) {
+        return vec4<f32>(building_color(in, n, front), 1.0);
     }
     let s = surf_coarse(in, n, front);
     var albedo = s.albedo;

@@ -646,14 +646,22 @@ fn water_shade(
     return vec4<f32>(rgb, alpha * diffuse_base.a * in.color.a);
 }
 
+// Lumière d'une lightmap brute : relevée comme Q3, hautes lumières arrondies en
+// gardant la teinte. 62/255 donne 1 (cf. `lightmap::NEUTRAL`).
+fn baked_light(stored: vec3<f32>) -> vec3<f32> {
+    let raw = max(stored, vec3<f32>(0.014)); // aucun mur tout à fait noir
+    return raw * 6.0 / (1.0 + 1.9 * max(raw.r, max(raw.g, raw.b)));
+}
+
 fn shade(in: VsOut) -> vec4<f32> {
     let diffuse = textureSample(diffuse_tex, diffuse_samp, in.tex_uv);
-    let lm = textureSample(
+    let raw_light = textureSample(
         lightmap_tex,
         lightmap_samp,
         in.lightmap_uv,
         i32(in.lightmap_layer),
     );
+    let lm = vec4<f32>(baked_light(raw_light.rgb), 1.0);
     // Branche eau : si le bit FLAG_WATER (bit 0 de flags.x) est set,
     // on bascule sur le pipeline visuel dédié.
     if ((material_params.flags.x & 1u) != 0u) {
@@ -662,8 +670,7 @@ fn shade(in: VsOut) -> vec4<f32> {
     // Couleur de vertex effective : selon le rgbgen du shader, on garde
     // la couleur baked ou on la remplace par un glow (wave) ou une const.
     let vc = compute_rgb(in.color);
-    // couleur baked × lightmap × diffuse. Le sampler lightmap applique déjà
-    // l'overbright CPU-side en écrivant en Rgba8Unorm non-sRGB.
+    // couleur baked × lightmap × diffuse.
     var rgb = vc.rgb * lm.rgb * diffuse.rgb;
     // **CSM shadow factor** (v0.9.5++ #7) — on échantillonne la shadow
     // map du soleil et on assombrit la composante "lightmap directe".
@@ -671,8 +678,15 @@ fn shade(in: VsOut) -> vec4<f32> {
     // donc on n'écrase pas tout : on module à 65 % max (35 % de
     // l'éclairage reste comme ambient via radiosity).
     let shadow = shadow_factor(in.world_pos, in.normal);
-    let shadow_mix = mix(0.35, 1.0, shadow); // 0.35 ambiant min
-    rgb = rgb * shadow_mix;
+    // (Les ombres fixes sont déjà dans la lightmap : on n'assombrit que
+    // ce qu'elle dit éclairé. Sans cela, tout intérieur, à l'abri du
+    // soleil, perdait les deux tiers de sa lumière.)
+    let baked = smoothstep(0.6, 1.4, dot(lm.rgb, vec3<f32>(0.299, 0.587, 0.114)));
+    rgb = rgb * mix(1.0, mix(0.5, 1.0, shadow), baked);
+    // La courbe filmique finale (ACES) écrase les tons sombres de moitié :
+    // on les relève d'autant ici, sans toucher aux zones claires.
+    let lit = max(rgb.r, max(rgb.g, rgb.b));
+    rgb = rgb * mix(2.4, 1.0, smoothstep(0.0, 0.40, lit));
     // Ajout additif des dlights (halos rockets / muzzle flashes) —
     // PAS modulé par shadow car ce sont des lights locales (point
     // lights) qui ne sont pas occluded par la shadow map solaire.

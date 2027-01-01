@@ -20,6 +20,7 @@ pub mod decal;
 pub mod dlight;
 pub mod flare;
 pub mod fog;
+pub mod character;
 pub mod frustum;
 pub mod fsr;
 pub mod gi;
@@ -36,6 +37,7 @@ pub mod rt;
 pub mod scenery;
 pub mod sky;
 pub mod terrain;
+pub mod glyphs;
 pub mod text;
 pub mod video;
 
@@ -1126,6 +1128,8 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             self.queue.clone(),
             &self.camera_bgl,
             mat_cache.bind_group_layout(),
+            &self.shadow_bgl,
+            &self.shadow_pass_bgl,
             SCENE_HDR_FORMAT,
         );
         debug!("renderer: matériaux attachés");
@@ -1169,7 +1173,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     /// seule fois par session (le mesh est partagé).
     pub fn upload_drone_mesh(&mut self, mesh: &q3_model::glb::GlbMesh) {
         let dr = self.drone_gpu.get_or_insert_with(|| {
-            drone::DroneRenderer::new(self.device.clone(), self.queue.clone(), &self.camera_bgl)
+            drone::DroneRenderer::new(self.device.clone(), self.queue.clone(), &self.camera_bgl, &self.shadow_pass_bgl)
         });
         dr.upload_mesh(mesh);
     }
@@ -1198,7 +1202,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     /// etc.) sous une clé string. Réutilise le pipeline drone.
     pub fn upload_prop(&mut self, name: &str, mesh: &q3_model::glb::GlbMesh) {
         let dr = self.drone_gpu.get_or_insert_with(|| {
-            drone::DroneRenderer::new(self.device.clone(), self.queue.clone(), &self.camera_bgl)
+            drone::DroneRenderer::new(self.device.clone(), self.queue.clone(), &self.camera_bgl, &self.shadow_pass_bgl)
         });
         dr.upload_prop(name, mesh);
     }
@@ -1367,7 +1371,15 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         let Some(md3) = self.md3.as_mut() else {
             return Err(Error::renderer("md3: matériaux non attachés"));
         };
-        md3.load(vfs, path)
+        let mesh = md3.load(vfs, path)?;
+        // Textures des personnages et des armes décodées maintenant : en pleine partie,
+        // l'image sauterait au premier bot aperçu.
+        if let (Some(mats), true) = (self.material_cache.as_mut(), character::is_character_path(path)) {
+            for s in &mesh.surfaces {
+                mats.resolve(&s.shader_name);
+            }
+        }
+        Ok(mesh)
     }
 
     /// Queue une instance MD3 pour la frame en cours (frame 0 statique).
@@ -1410,7 +1422,11 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         light: Option<md3::EntityLight>,
     ) {
         if let Some(md3) = self.md3.as_mut() {
-            md3.queue_world(mesh, transform, color, frame_a, frame_b, lerp, light);
+            if mesh.character.is_some() {
+                md3.characters.queue(mesh, transform, color, frame_a, frame_b, lerp, light);
+            } else {
+                md3.queue_world(mesh, transform, color, frame_a, frame_b, lerp, light);
+            }
         }
     }
 
@@ -1449,6 +1465,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     pub fn begin_frame(&mut self) {
         let (w, h) = (self.surface_config.width, self.surface_config.height);
         self.text.begin_frame(w, h);
+        self.text.set_zoom((h as f32 / 1080.0).clamp(0.6, 4.0));
         self.video.begin_frame();
         self.map_image.begin_frame();
         if let Some(md3) = self.md3.as_mut() {
@@ -1667,7 +1684,8 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     /// Affiche la carte dans le rectangle écran donné (pixels), sous le
     /// HUD, par-dessus un voile noir d'opacité `veil` sur le jeu.
     pub fn show_map_image(&mut self, x: f32, y: f32, w: f32, h: f32, veil: f32) {
-        self.map_image.show_over(video::VideoFit::Rect { x, y, w, h }, 1.0, veil);
+        let z = self.text.zoom();
+        self.map_image.show_over(video::VideoFit::Rect { x: x * z, y: y * z, w: w * z, h: h * z }, 1.0, veil);
     }
 
     /// Efface le HUD déjà émis pour cette frame (cinématique plein écran).
@@ -1683,6 +1701,12 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     /// Émet un rectangle plein de couleur `color` (RGBA).
     pub fn push_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
         self.text.push_rect(x, y, w, h, color);
+    }
+
+    /// Dessin vectoriel de l'interface : panneaux, traits, arcs, icônes et
+    /// texte à chasse variable.
+    pub fn ui(&mut self) -> &mut text::TextRenderer {
+        &mut self.text
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1784,6 +1808,16 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             if let Some(sc) = self.scenery_gpu.as_mut() {
                 sc.update(self.camera.position, &frustum);
             }
+        }
+
+        if let Some(md3) = self.md3.as_mut() {
+            md3.characters.prepare(
+                &self.device,
+                &self.queue,
+                self.camera.position,
+                &frustum::Frustum::from_view_proj(&uniform.view_proj),
+                self.terrain_gpu.as_ref().map(|tg| tg.params()),
+            );
         }
 
         // **Buckets de draw** — désormais pré-résolus une fois par map
@@ -1902,6 +1936,12 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             }
         }
 
+        // Objets de la frame : envoyés une fois, dessinés dans la carte
+        // d'ombre puis dans la passe principale.
+        if let Some(dr) = self.drone_gpu.as_mut() {
+            dr.prepare(&self.pending_drones, &self.pending_props);
+        }
+
         // ─── **Ombres dynamiques du décor** (cartes terrain) ───
         // La même carte d'ombre, cadrée sur les alentours de la caméra :
         // arbres, fougères et rochers proches y sont rendus vus du soleil.
@@ -1955,6 +1995,17 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                 // Les ombres s'allongent quand le soleil descend : on
                 // élargit d'autant la recherche des objets qui en projettent.
                 sc.draw_shadow(&mut shadow_pass, center, h * 1.25 + 350.0 / sun.z.max(0.1));
+            }
+            if let (Some(md3), true) = (self.md3.as_ref(), casts) {
+                shadow_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                shadow_pass.set_bind_group(2, &self.shadow_pass_bind_group, &[]);
+                md3.characters.draw_shadow(&mut shadow_pass);
+            }
+            // Véhicules, caisses, objets posés.
+            if let (Some(dr), true) = (self.drone_gpu.as_ref(), casts) {
+                shadow_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                shadow_pass.set_bind_group(2, &self.shadow_pass_bind_group, &[]);
+                dr.draw(&mut shadow_pass, true);
             }
         }
 
@@ -2056,21 +2107,9 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             // Instance) avec un seul write par frame. Plus de bug
             // de uniform partagé. Les props sont groupés par nom
             // pour qu'on fasse 1 draw_indexed par mesh distinct.
-            if !self.pending_drones.is_empty() || !self.pending_props.is_empty() {
+            if let Some(dr) = self.drone_gpu.as_ref() {
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                // Group props par nom.
-                let mut groups: hashbrown::HashMap<String, Vec<drone::DroneInstance>> =
-                    hashbrown::HashMap::new();
-                for (name, inst) in &self.pending_props {
-                    groups.entry(name.clone()).or_default().push(*inst);
-                }
-                let groups_ref: Vec<(&str, &[drone::DroneInstance])> = groups
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_slice()))
-                    .collect();
-                if let Some(dr) = self.drone_gpu.as_mut() {
-                    dr.flush_and_draw(&mut pass, &self.pending_drones, &groups_ref);
-                }
+                dr.draw(&mut pass, false);
             }
         }
         self.pending_drones.clear();
@@ -2140,7 +2179,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                     timestamp_writes: None,
                 });
                 md3_pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                md3.flush_world(&mut md3_pass, mats);
+                md3.flush_world(&mut md3_pass, &self.shadow_bind_group, mats);
             }
         }
 
@@ -2623,7 +2662,14 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         self.surface_config.height
     }
 
-    /// Projette un point monde Q3 vers des coordonnées écran (en pixels,
+    /// Taille de l'écran en unités d'interface (1080 de haut, sauf si
+    /// l'agrandissement a été changé par `ui().set_zoom`).
+    pub fn hud_size(&self) -> (f32, f32) {
+        let z = self.text.zoom();
+        (self.width() as f32 / z, self.height() as f32 / z)
+    }
+
+    /// Projette un point monde Q3 vers des coordonnées écran (unités HUD,
     /// origine haut-gauche, Y vers le bas comme pour le HUD).
     ///
     /// Retourne `None` si le point est derrière la caméra ou hors frustum
@@ -2646,8 +2692,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         if !(-1.2..=1.2).contains(&ndc_x) || !(-1.2..=1.2).contains(&ndc_y) {
             return None;
         }
-        let w = self.surface_config.width as f32;
-        let h = self.surface_config.height as f32;
+        let (w, h) = self.hud_size();
         // NDC Y va de -1 (bas) à +1 (haut) ; pixels vont de 0 (haut) à h (bas).
         let sx = (ndc_x * 0.5 + 0.5) * w;
         let sy = (1.0 - (ndc_y * 0.5 + 0.5)) * h;

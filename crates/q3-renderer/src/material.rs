@@ -385,7 +385,17 @@ impl MaterialCache {
         //    l'image comme texture opaque, sans animation, sans clamp.
         //    Sans ce fallback, toute map ship vanilla rend 100 % en
         //    damier rose "texture manquante".
-        if let Some(shader) = self.registry.get(key) {
+        // (Les modèles nomment leurs textures avec l'extension, les scripts
+        // sans. On ne suit le script que pour les flammes et halos, dont le
+        // mélange additif compte ; ailleurs, la texture est le bon choix.)
+        let glow = || {
+            let bare = key.strip_suffix(".tga").or_else(|| key.strip_suffix(".jpg"))?;
+            self.registry.get(bare).filter(|s| {
+                let first = s.stages.iter().find(|s| matches!(s.map, MapSource::Texture(_) | MapSource::Animated { .. }));
+                first.is_some_and(|s| BlendClass::from_stage(s.blend, false) == BlendClass::Additive)
+            })
+        };
+        if let Some(shader) = self.registry.get(key).or_else(glow) {
             if let Some(stage) = shader
                 .stages
                 .iter()
@@ -440,7 +450,7 @@ impl MaterialCache {
         shader_name: String,
     ) -> Option<Arc<Material>> {
         let base = strip_ext(tex_name);
-        let img = match self.images.load(base) {
+        let img = match load_hd(base).map_or_else(|| self.images.load(base), Ok) {
             Ok(i) => i,
             Err(e) => {
                 warn!("material '{}' : image '{}' KO ({})", key, tex_name, e);
@@ -722,6 +732,21 @@ fn build_mip_chain(width: u32, height: u32, level0: &[u8]) -> Vec<Vec<u8>> {
         h = next_h;
     }
     levels
+}
+
+/// Version agrandie d'une texture de personnage ou d'arme, si le joueur l'a
+/// générée (`tools/upscale_characters.py`) : `assets/hd/<nom>.q3v`.
+fn load_hd(base: &str) -> Option<Arc<Image>> {
+    let base = base.to_ascii_lowercase().replace('\\', "/");
+    if !crate::character::is_character_path(&base) {
+        return None;
+    }
+    let bytes = std::fs::read(format!("assets/hd/{base}.q3v")).ok()?;
+    let img = q3_image::vector::decode(&bytes);
+    if img.is_none() {
+        warn!("texture HD illisible '{base}.q3v'");
+    }
+    img.map(Arc::new)
 }
 
 fn upload_texture(

@@ -541,6 +541,10 @@ impl PlayerMove {
     ///     parfaitement verticaux dans une heightmap (on pourra le
     ///     rajouter plus tard pour les falaises de Mafate).
     ///
+    /// `support(pieds)` rend l'altitude du plancher, de la marche ou du toit
+    /// sous un point (`NEG_INFINITY` s'il n'y en a pas) : on y marche comme
+    /// sur le relief.
+    ///
     /// Suffit pour explorer la map BR.  Peaufinage gameplay (slide
     /// down slopes, sprint scaling sur pente, etc.) viendra après.
     pub fn tick_terrain(
@@ -548,6 +552,7 @@ impl PlayerMove {
         cmd: MoveCmd,
         params: PhysicsParams,
         terrain: &q3_terrain::Terrain,
+        support: impl Fn(Vec3) -> f32,
     ) {
         // Crouch toggle simple (pas de plafond à tester sur terrain).
         self.crouching = cmd.crouch;
@@ -564,8 +569,10 @@ impl PlayerMove {
         let swim_floor = terrain.meta.water_level - TERRAIN_WADE_DEPTH;
         let foot_z = self.origin.z + PLAYER_HULL_MIN_Z;
         let seabed_z = terrain.height_at(self.origin.x, self.origin.y);
-        let ground_z = seabed_z.max(swim_floor);
-        let swimming = seabed_z < swim_floor;
+        let deck = support(Vec3::new(self.origin.x, self.origin.y, foot_z));
+        let ground_z = seabed_z.max(swim_floor).max(deck);
+        let swimming = seabed_z < swim_floor && deck < swim_floor;
+        let on_deck = deck > seabed_z;
         self.on_ground = (foot_z - ground_z) <= 2.0;
 
         // Wall-jump terrain : skip pour ce premier pass (pas de murs
@@ -597,7 +604,7 @@ impl PlayerMove {
         // on essaie de monter une pente trop raide. Empêche le joueur
         // de monter le Piton des Neiges en ligne droite à 320 u/s.
         let n = terrain.normal_at(self.origin.x, self.origin.y);
-        if n.z < TERRAIN_MAX_WALK_SLOPE && self.on_ground && !swimming {
+        if n.z < TERRAIN_MAX_WALK_SLOPE && self.on_ground && !swimming && !on_deck {
             let horiz = Vec3::new(self.velocity.x, self.velocity.y, 0.0);
             // Direction de montée = projection horizontale de -n (pointe
             // vers le sommet de la pente).  Si la vélocité a une compo
@@ -621,7 +628,17 @@ impl PlayerMove {
         // sous le sol → remonté brusque (le joueur ne traverse jamais
         // la heightmap).  Si on est au-dessus → laisse tomber par
         // gravité au prochain tick.
-        let new_ground_z = terrain.height_at(self.origin.x, self.origin.y).max(swim_floor);
+        let new_foot_z = self.origin.z + PLAYER_HULL_MIN_Z;
+        // (Plancher cherché depuis la plus haute des deux positions : une
+        // chute rapide ne traverse pas une dalle.)
+        let deck = support(Vec3::new(self.origin.x, self.origin.y, new_foot_z.max(foot_z)));
+        let new_ground_z = terrain.height_at(self.origin.x, self.origin.y).max(swim_floor).max(deck);
+        // Descente d'escalier : le pied suit la marche du dessous.
+        let gap = new_foot_z - new_ground_z;
+        if on_deck && self.on_ground && self.velocity.z <= 0.0 && gap > 0.0 && gap <= 18.0 {
+            self.origin.z -= gap;
+            self.velocity.z = 0.0;
+        }
         let new_foot_z = self.origin.z + PLAYER_HULL_MIN_Z;
         if new_foot_z < new_ground_z {
             // Snap pieds sur le sol.

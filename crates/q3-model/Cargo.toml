@@ -15,5 +15,6 @@ tracing = { workspace = true }
 gltf = { workspace = true }
 thiserror = { workspace = true }
 image = { workspace = true }
+q3-image = { workspace = true }
 glam = { workspace = true }
 hashbrown = { workspace = true }

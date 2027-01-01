@@ -43,6 +43,10 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use tracing::{debug, warn};
 
+/// Refus dus à un défi périmé : le client réessaie au lieu d'abandonner.
+const BAD_CHALLENGE: &[u8] = b"Bad challenge.";
+const NO_CHALLENGE: &[u8] = b"No challenge for this address.";
+
 /// États du handshake côté client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientState {
@@ -119,7 +123,9 @@ impl ClientHandshake {
             Err(e) => return ClientStep::Failed(format!("parse OOB: {e}")),
         };
         match (self.state, msg.command.as_str()) {
-            (ClientState::Challenging, "challengeResponse") => {
+            // (`Connecting` : réponse à un second essai ; son défi remplace
+            // le premier côté serveur, on repart donc avec celui-là.)
+            (ClientState::Challenging | ClientState::Connecting, "challengeResponse") => {
                 let Some(challenge) = parse_u32_payload(&msg.payload) else {
                     return ClientStep::Failed("challengeResponse: payload invalide".into());
                 };
@@ -143,6 +149,12 @@ impl ClientHandshake {
                 let challenge = self.challenge.unwrap_or(0);
                 debug!("handshake: client connecté (challenge={challenge})");
                 ClientStep::Done { challenge }
+            }
+            // Réponses tardives à un essai déjà remplacé : sans effet.
+            (ClientState::Challenging | ClientState::Connected, "connectResponse" | "print")
+            | (ClientState::Connected, "challengeResponse") => ClientStep::Idle,
+            (ClientState::Connecting, "print") if msg.payload == BAD_CHALLENGE || msg.payload == NO_CHALLENGE => {
+                ClientStep::Idle
             }
             // Refus expliqué par le serveur.
             (ClientState::Connecting, "print") => {
@@ -281,7 +293,7 @@ impl ServerHandshake {
                     warn!("connect sans challenge préalable de {addr}");
                     return Ok(Some(OobMessage {
                         command: "print".into(),
-                        payload: b"No challenge for this address.".to_vec(),
+                        payload: NO_CHALLENGE.to_vec(),
                     }
                     .to_bytes()));
                 };
@@ -303,7 +315,7 @@ impl ServerHandshake {
                     );
                     return Ok(Some(OobMessage {
                         command: "print".into(),
-                        payload: b"Bad challenge.".to_vec(),
+                        payload: BAD_CHALLENGE.to_vec(),
                     }
                     .to_bytes()));
                 }
@@ -457,7 +469,7 @@ mod tests {
     /// client renonce.
     #[test]
     fn client_refuses_a_server_of_another_version() {
-        for (payload, ok) in [("", false), ("1", false), ("99", false), ("2", PROTOCOL_VERSION == 2)] {
+        for (payload, ok) in [("", false), ("1", false), ("99", false), ("2", PROTOCOL_VERSION == 2), ("3", PROTOCOL_VERSION == 3)] {
             let mut client = ClientHandshake::new("");
             client.state = ClientState::Connecting;
             let reply = OobMessage { command: "connectResponse".into(), payload: payload.into() };
@@ -554,5 +566,34 @@ mod tests {
         let mut client = ClientHandshake::new("");
         let _ = client.start();
         assert_eq!(client.start(), ClientStep::Idle);
+    }
+
+    /// Réseau lent : le client a déjà relancé quand les réponses du premier
+    /// essai arrivent. Il finit connecté quel que soit leur ordre.
+    #[test]
+    fn late_answers_do_not_break_the_connection() {
+        let addr: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        let mut server = ServerHandshake::new_with_seed(7);
+        let mut client = ClientHandshake::new("\\name\\lent");
+        let sent = |step: ClientStep| match step {
+            ClientStep::Send(b) => b,
+            other => panic!("envoi attendu, reçu {other:?}"),
+        };
+        let first = server.handle(addr, &sent(client.start())).unwrap().unwrap();
+        let connect = sent(client.handle(&first));
+        let late = server.handle(addr, &connect).unwrap().unwrap();
+        // Pas de réponse à temps : nouvel essai.
+        let mut client = ClientHandshake::new("\\name\\lent");
+        let second = server.handle(addr, &sent(client.start())).unwrap().unwrap();
+        assert_eq!(client.handle(&late), ClientStep::Idle);
+        // La vieille réponse au premier défi passe devant la bonne.
+        let stale = sent(client.handle(&first));
+        let refused = server.handle(addr, &stale).unwrap().unwrap();
+        let good = sent(client.handle(&second));
+        assert_eq!(client.handle(&refused), ClientStep::Idle);
+        let ok = server.handle(addr, &good).unwrap().unwrap();
+        assert!(matches!(client.handle(&ok), ClientStep::Done { .. }));
+        assert_eq!(client.handle(&late), ClientStep::Idle, "doublon après connexion");
+        assert!(server.is_connected(&addr));
     }
 }

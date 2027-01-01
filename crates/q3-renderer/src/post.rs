@@ -823,6 +823,13 @@ fn color_grade(rgb: vec3<f32>) -> vec3<f32> {
     return mix(rgb, satured, 0.25);
 }
 
+// Reflets d'objectif : réservés au soleil et aux explosions — des fenêtres
+// éclairées la nuit laissaient des taches floues dans le ciel.
+fn dazzle(uv: vec2<f32>) -> vec3<f32> {
+    let c = textureSample(bloom_tex, samp, uv).rgb;
+    return c * smoothstep(1.0, 2.5, max(c.r, max(c.g, c.b)));
+}
+
 @fragment
 fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
     // **Chromatic aberration** — DÉSACTIVÉ (v0.9.5++ polish) — le user
@@ -945,21 +952,21 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
     // Ghost 1 : symétrique exact (offset = 1.0 → de l'autre côté du centre)
     let g1_uv = in.uv + to_center * 2.0;
     let g1_w = clamp(1.0 - length(g1_uv - vec2<f32>(0.5, 0.5)) * 1.6, 0.0, 1.0);
-    ghosts = ghosts + textureSample(bloom_tex, samp, g1_uv).rgb * g1_w * 0.45
+    ghosts = ghosts + dazzle(g1_uv) * g1_w * 0.45
                     * vec3<f32>(1.0, 0.92, 0.82); // teinte chaude
     // Ghost 2 : 0.6× distance — proche du centre
     let g2_uv = in.uv + to_center * 1.6;
     let g2_w = clamp(1.0 - length(g2_uv - vec2<f32>(0.5, 0.5)) * 1.4, 0.0, 1.0);
-    ghosts = ghosts + textureSample(bloom_tex, samp, g2_uv).rgb * g2_w * 0.30
+    ghosts = ghosts + dazzle(g2_uv) * g2_w * 0.30
                     * vec3<f32>(0.85, 1.0, 1.05); // teinte cyan
     // Ghost 3 : 0.3× — petit halo près du centre
     let g3_uv = in.uv + to_center * 1.3;
     let g3_w = clamp(1.0 - length(g3_uv - vec2<f32>(0.5, 0.5)) * 1.2, 0.0, 1.0);
-    ghosts = ghosts + textureSample(bloom_tex, samp, g3_uv).rgb * g3_w * 0.20;
+    ghosts = ghosts + dazzle(g3_uv) * g3_w * 0.20;
     // Ghost 4 : décalage opposé — fantôme externe
     let g4_uv = in.uv - to_center * 0.5;
     let g4_w = clamp(1.0 - length(g4_uv - vec2<f32>(0.5, 0.5)) * 1.8, 0.0, 1.0);
-    ghosts = ghosts + textureSample(bloom_tex, samp, g4_uv).rgb * g4_w * 0.25
+    ghosts = ghosts + dazzle(g4_uv) * g4_w * 0.25
                     * vec3<f32>(1.05, 0.95, 0.85);
     // Halo radial : brouillard léger autour du centre quand bloom fort
     let center_bloom = textureSample(bloom_tex, samp, vec2<f32>(0.5, 0.5)).rgb;

@@ -43,7 +43,10 @@ use q3_common::Error;
 ///
 /// 2 : match Battle Royale dans les snapshots, véhicules, touche d'action,
 /// obstacles de l'île simulés par le serveur.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 3 : végétation éclaircie (client et serveur recalculent les mêmes arbres).
+/// 4 : villes et bâtiments de l'île ; armes, propulseurs et pièges des arènes
+/// gérés par le serveur.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Tag de paquet client → serveur (batch de `UserCmd`).
 pub const TAG_CLIENT_PACKET: u8 = 1;
@@ -980,6 +983,14 @@ pub mod sound_id {
     pub const PICKUP_AMMO: u8 = 3;
     pub const PICKUP_POWERUP: u8 = 4;
     pub const PICKUP_WEAPON: u8 = 5;
+}
+
+/// Valeurs de `PlayerKilled::weapon` quand c'est le décor qui tue (au-delà
+/// des emplacements d'armes).
+pub mod world_kill {
+    pub const VOID: u8 = 20;
+    pub const LAVA: u8 = 21;
+    pub const HURT: u8 = 22;
 }
 
 /// Type d'explosion — pour piloter visuels/audio côté client.

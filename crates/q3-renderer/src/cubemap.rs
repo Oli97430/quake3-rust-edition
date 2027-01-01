@@ -37,6 +37,19 @@ pub struct Cubemap {
     pub base_path: String,
 }
 
+/// Face livrée avec le jeu (`assets/textures/<nom>.tga`), hors des pk3 :
+/// cherchée depuis le dossier courant puis autour de l'exécutable.
+fn bundled(name: &str) -> Option<std::sync::Arc<q3_image::Image>> {
+    let exe = std::env::current_exe().ok();
+    let bases = std::env::current_dir().ok().into_iter().chain(
+        exe.iter().flat_map(|e| e.ancestors().skip(1).take(3)).map(|p| p.to_path_buf()),
+    );
+    bases
+        .filter_map(|b| std::fs::read(b.join("assets/textures").join(format!("{name}.tga"))).ok())
+        .find_map(|bytes| q3_image::Image::decode(&bytes, Some("tga")).ok())
+        .map(std::sync::Arc::new)
+}
+
 impl Cubemap {
     /// Tente de charger les 6 faces. Les chemins essayés sont
     /// `<base_path><suffixe>.tga` (puis `.jpg` / `.png` via le fallback de
@@ -57,6 +70,7 @@ impl Cubemap {
             let name = format!("{base_path}{suffix}");
             let img = images
                 .load(&name)
+                .or_else(|e| bundled(&name).ok_or(e))
                 .map_err(|e| Error::renderer(format!("cubemap: face '{name}' KO: {e}")))?;
             if img.width != img.height {
                 return Err(Error::renderer(format!(
