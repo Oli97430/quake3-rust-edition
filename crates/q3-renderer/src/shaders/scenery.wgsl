@@ -20,6 +20,10 @@ struct SceneryParams {
     mist: array<vec4<f32>, 3>, // cuvettes à brume (cf. atmo.wgsl)
 };
 @group(1) @binding(0) var<uniform> params: SceneryParams;
+// Bruit raccordable des matières : 4 canaux indépendants, 16 cellules par
+// tuile (cf. `noise_mips` côté Rust).
+@group(1) @binding(1) var noise_tex: texture_2d<f32>;
+@group(1) @binding(2) var noise_samp: sampler;
 
 
 // ─── Ombres dynamiques du décor ────────────────────────────────────
@@ -82,6 +86,15 @@ struct VsOut {
     @location(3) sunlit: f32,
     // Lumière qui traverse le feuillage quand on regarde vers le soleil.
     @location(4) glow: f32,
+    // Position dans l'objet (avant le vent), décalée par instance : les
+    // motifs de matière y sont accrochés, donc ils ne glissent pas.
+    @location(5) local: vec3<f32>,
+    // x = matière (alpha de la couleur de sommet), y = distance à la caméra.
+    @location(6) info: vec2<f32>,
+    @location(7) world: vec3<f32>,
+    // Normale horizontale dans le repère de l'objet : sur une palme, elle
+    // pointe de la nervure vers le bord (nulle sur la nervure).
+    @location(8) side: vec2<f32>,
 };
 
 // Position monde d'un sommet : échelle (avec fondu de distance),
@@ -116,14 +129,18 @@ fn vs_shadow(in: VsIn) -> @builtin(position) vec4<f32> {
     return sun_shadow.view_proj * vec4<f32>(scenery_world(in), 1.0);
 }
 
-@vertex
-fn vs_main(in: VsIn) -> VsOut {
+// Sommet complet, commun aux trois niveaux de rendu.
+fn scenery_vertex(in: VsIn) -> VsOut {
     var out: VsOut;
     let c = in.rot_phase_dist.x;
     let s = in.rot_phase_dist.y;
     let world = scenery_world(in);
 
     out.clip_pos = camera.view_proj * vec4<f32>(world, 1.0);
+    out.local = in.pos_sway.xyz * in.origin_scale.w + vec3<f32>(in.rot_phase_dist.z * 37.0, in.rot_phase_dist.z * 11.0, 0.0);
+    out.world = world;
+    out.side = in.normal.xy;
+    out.info = vec2<f32>(in.color.a, distance(world, camera.view_pos.xyz));
     out.normal = vec3<f32>(
         in.normal.x * c - in.normal.y * s,
         in.normal.x * s + in.normal.y * c,
@@ -152,33 +169,261 @@ fn vs_main(in: VsIn) -> VsOut {
     let toward_sun = clamp(dot(normalize(world - camera.view_pos.xyz), sun), 0.0, 1.0);
     out.glow = leaf * toward_sun * toward_sun * toward_sun * smoothstep(0.0, 0.15, sun.z);
     out.veil = atmo_veil(
-        camera.view_pos.xyz, world, camera.time_info.x, sun.z,
+        camera.view_pos.xyz, world, camera.time_info.x, sun,
         params.fog_color, params.fog_params,
         params.mist[0], params.mist[1], params.mist[2],
     );
     return out;
 }
 
-@fragment
-fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    var n = normalize(in.normal);
-    // Feuilles et brins sont à double face.
-    if (!front) {
-        n = -n;
-    }
+// Bruit des matières « en volume » : deux coupes croisées de la texture
+// (une seule s'étire en traînées sur les faces qui lui sont parallèles).
+// `cell` = taille d'une cellule de bruit en unités monde ; le niveau de
+// mip est choisi d'après la distance (les motifs trop fins pour l'écran
+// se fondent d'eux-mêmes en gris moyen, sans scintiller).
+fn mat_tex(p: vec3<f32>, cell: f32, dist: f32) -> vec4<f32> {
+    let s = 1.0 / (cell * 16.0);
+    // Un pixel couvre ~0,0012 × distance unités ; un texel, cell / 16.
+    let lod = log2(max(dist * 0.0012 * 16.0 / cell, 1.0));
+    let a = textureSampleLevel(noise_tex, noise_samp, (p.xy + p.z * vec2<f32>(0.37, 0.71)) * s, lod);
+    let b = textureSampleLevel(noise_tex, noise_samp, (p.yz * 1.13 + p.x * vec2<f32>(0.53, 0.29)) * s + vec2<f32>(0.37, 0.61), lod);
+    return 0.5 * (a + b.gbar);
+}
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    return scenery_vertex(in);
+}
+
+// ─── Niveau léger : herbe, fleurs, canne ───────────────────────────
+// Ces objets n'ont ni matière ni découpe : moins de données par sommet,
+// et pas de `discard`, donc le test de profondeur précoce reste actif
+// (l'herbe se recouvre beaucoup).
+struct VsPlain {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) color: vec3<f32>,
+    @location(2) veil: vec4<f32>,
+    @location(3) sunlit: f32,
+    @location(4) glow: f32,
+};
+
+@vertex
+fn vs_plain(in: VsIn) -> VsPlain {
+    let full = scenery_vertex(in);
+    var out: VsPlain;
+    out.clip_pos = full.clip_pos;
+    out.normal = full.normal;
+    out.color = full.color;
+    out.veil = full.veil;
+    out.sunlit = full.sunlit;
+    out.glow = full.glow;
+    return out;
+}
+
+// Éclairage commun : hémisphère + soleil en demi-Lambert + contre-jour.
+// `spec` = reflet du soleil déjà calculé (0 si la matière n'en a pas).
+fn scenery_light(albedo: vec3<f32>, n: vec3<f32>, occl: f32, sunlit: f32, glow: f32, spec: f32) -> vec3<f32> {
     let l = atmo_sun(camera.time_info, params.sun_dir.xyz);
     // Demi-Lambert : le feuillage à contre-jour ne tombe pas au noir.
     let wrap = clamp((dot(n, l) + 0.35) / 1.35, 0.0, 1.0);
     let sky_amb = vec3<f32>(0.40, 0.55, 0.70);
-    let ground_amb = vec3<f32>(0.20, 0.17, 0.11);
+    // Lumière renvoyée par le sol et les feuilles voisines : verte et
+    // chaude, elle éclaire les troncs et le dessous des houppiers.
+    let ground_amb = vec3<f32>(0.26, 0.30, 0.14);
     let hemi = mix(ground_amb, sky_amb, clamp(n.z * 0.5 + 0.5, 0.0, 1.0));
-    let sunlit = in.sunlit;
-    let lit = in.color * (hemi * atmo_ambient(l.z) * 0.70 + atmo_sun_color(l.z) * wrap * 0.80 * sunlit)
-            * params.sun_dir.w;
-
+    let sun_col = atmo_sun_color(l.z);
+    let lit = albedo * (hemi * atmo_ambient(l.z) * 0.95 * occl + sun_col * wrap * 0.85 * sunlit * (0.6 + 0.4 * occl))
+            + sun_col * spec * sunlit;
     // Contre-jour : la face à l'ombre s'allume d'un vert-jaune chaud.
-    let through = in.color * vec3<f32>(1.35, 1.30, 0.45) * atmo_sun_color(l.z)
-                * (in.glow * (1.0 - wrap) * sunlit * 0.9 * params.sun_dir.w);
+    let through = albedo * vec3<f32>(1.35, 1.30, 0.45) * sun_col * (glow * (1.0 - wrap) * sunlit * 0.9);
+    return (lit + through) * params.sun_dir.w;
+}
 
-    return vec4<f32>((lit + through) * in.veil.a + in.veil.rgb, 1.0);
+@fragment
+fn fs_plain(in: VsPlain, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var n = normalize(in.normal);
+    if (!front) {
+        n = -n;
+    }
+    let col = scenery_light(in.color, n, 1.0, in.sunlit, in.glow, 0.0);
+    return vec4<f32>(col * in.veil.a + in.veil.rgb, 1.0);
+}
+
+// ─── Matières ──────────────────────────────────────────────────────
+// Partie **grossière** d'une matière : ce qui se voit encore de loin
+// (masses claires et sombres, sillons, mousse). Aucune découpe.
+struct Surf {
+    albedo: vec3<f32>,
+    occl: f32,
+    // Bruit à grande échelle de la matière, réutilisé par le détail fin.
+    big: vec4<f32>,
+};
+
+fn surf_coarse(in: VsOut, n: vec3<f32>, front: bool) -> Surf {
+    var s: Surf;
+    s.albedo = in.color;
+    s.occl = 1.0;
+    s.big = vec4<f32>(0.5);
+    let mat = in.info.x;
+    let dist = in.info.y;
+    let p = in.local;
+    if (mat >= 0.88 && mat < 0.95) {
+        // Palme : nervure centrale, plus jaune.
+        let across = clamp(length(in.side) / 0.514, 0.0, 1.0);
+        s.albedo = mix(s.albedo, vec3<f32>(0.42, 0.44, 0.14), (1.0 - smoothstep(0.03, 0.10, across)) * 0.7);
+    } else if (mat > 0.70 && mat < 0.81) {
+        // Masse de feuillage : bouquets clairs et sombres.
+        s.big = mat_tex(p, 30.0, dist);
+        let clump = s.big.r;
+        s.albedo = s.albedo * (0.50 + 0.85 * clump);
+        // Jeunes feuilles plus jaunes sur les bouquets clairs, vieilles
+        // feuilles plus bleues dans les creux.
+        s.albedo = mix(s.albedo, s.albedo * vec3<f32>(1.50, 1.25, 0.50), smoothstep(0.55, 0.85, s.big.g) * 0.50);
+        s.albedo = mix(s.albedo, s.albedo * vec3<f32>(0.70, 0.95, 0.95), smoothstep(0.55, 0.85, s.big.b) * 0.35);
+        // Creux entre les bouquets : plus sombres.
+        s.occl = 0.45 + 0.55 * smoothstep(0.25, 0.65, clump);
+        // Intérieur du houppier : dans l'ombre.
+        if (!front) {
+            s.occl = s.occl * 0.5;
+        }
+    } else if (mat > 0.50 && mat <= 0.70) {
+        // Écorce : sillons verticaux, plaques, mousse au pied.
+        let lod = log2(max(dist * 0.0012 * 16.0 / 1.8, 1.0));
+        s.big = textureSampleLevel(noise_tex, noise_samp, vec2<f32>((p.x + p.y) * 0.035, p.z * 0.0028), lod);
+        let groove = s.big.r * 0.65 + s.big.g * 0.35;
+        s.albedo = s.albedo * (0.45 + 1.05 * groove) * (0.85 + 0.30 * s.big.b);
+        let moss = smoothstep(0.55, 0.75, s.big.a) * (1.0 - smoothstep(20.0, 150.0, abs(p.z)));
+        s.albedo = mix(s.albedo, vec3<f32>(0.035, 0.085, 0.020), moss * 0.55);
+        s.occl = 0.60 + 0.40 * groove;
+    } else if (mat <= 0.50) {
+        // Roche : masses claires et sombres, mousse sur le dessus.
+        s.big = mat_tex(p, 14.0, dist);
+        let mass = s.big.r;
+        s.albedo = s.albedo * (0.65 + 0.70 * mass);
+        s.occl = 0.55 + 0.45 * smoothstep(0.30, 0.60, mass);
+        let top = smoothstep(0.35, 0.85, n.z);
+        s.albedo = mix(s.albedo, vec3<f32>(0.030, 0.090, 0.022) * (0.7 + 0.6 * mass), top * smoothstep(0.50, 0.68, s.big.a) * 0.75);
+    }
+    return s;
+}
+
+// ─── Niveau lointain : matières grossières, sans découpe ───────────
+@fragment
+fn fs_far(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var n = normalize(in.normal);
+    if (!front) {
+        n = -n;
+    }
+    let s = surf_coarse(in, n, front);
+    let col = scenery_light(s.albedo, n, s.occl, in.sunlit, in.glow, 0.0);
+    return vec4<f32>(col * in.veil.a + in.veil.rgb, 1.0);
+}
+
+// ─── Niveau complet : détail fin et découpe des feuilles ───────────
+@fragment
+fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var n = normalize(in.normal);
+    let mat = in.info.x;
+    let dist = in.info.y;
+    let p = in.local;
+    let tuft = mat >= 0.81 && mat < 0.88;
+    if (tuft) {
+        // ── Touffe de feuilles. Sa normale porte l'éclairage de la masse
+        // (elle ne se retourne donc pas au dos du carré) ; sa longueur
+        // donne la distance au centre de la touffe : 0 au cœur, 1 au bord
+        // du cercle inscrit, 2 aux coins.
+        let rr = (dot(in.normal, in.normal) * 1.5 - 1.0) * 4.0;
+        let f = mat_tex(p, 6.0, dist);
+        // Bord déchiqueté et trous entre les feuilles.
+        if (rr + (0.5 - f.r) * 1.5 > 0.78) {
+            discard;
+        }
+        let leaf = smoothstep(0.30, 0.62, f.g);
+        var albedo = in.color * (0.50 + 0.75 * leaf) * mix(0.80, 1.12, clamp(rr, 0.0, 1.0));
+        // Jeunes pousses plus jaunes, par touches.
+        albedo = mix(albedo, albedo * vec3<f32>(1.45, 1.22, 0.55), smoothstep(0.60, 0.85, f.b) * 0.45);
+        n = normalize(n + (f.gba - 0.5) * 1.5);
+        let occl = (0.50 + 0.50 * clamp(rr, 0.0, 1.0)) * (0.60 + 0.40 * leaf);
+        let l = atmo_sun(camera.time_info, params.sun_dir.xyz);
+        let v = normalize(camera.view_pos.xyz - in.world);
+        let spec = pow(max(dot(n, normalize(l + v)), 0.0), 24.0) * 0.12 * leaf;
+        let col = scenery_light(albedo, n, occl, in.sunlit, in.glow, spec);
+        return vec4<f32>(col * in.veil.a + in.veil.rgb, 1.0);
+    }
+    // Feuilles et brins sont à double face.
+    if (!front) {
+        n = -n;
+    }
+    let s = surf_coarse(in, n, front);
+    var albedo = s.albedo;
+    var occl = s.occl;
+    var sheen = 0.0; // reflet du soleil
+    // Détail fin : plein sous 900u, éteint à 2 200u.
+    let fine = 1.0 - smoothstep(900.0, 2200.0, dist);
+
+    if (fine > 0.0) {
+        if (mat >= 0.88 && mat < 0.95) {
+            // ── Palme / fronde : folioles séparées.
+            let reach = length(in.side);
+            let across = clamp(reach / 0.514, 0.0, 1.0); // 0 = nervure, 1 = bord
+            let sd = in.side / max(reach, 0.0001);
+            // Abscisse le long de la nervure (les folioles lui sont perpendiculaires).
+            let along = (dot(p.xy, vec2<f32>(-sd.y, sd.x)) + p.z * 0.35) / 9.0;
+            let gap = abs(fract(along) - 0.5) * 2.0; // 0 = axe de la foliole, 1 = interstice
+            // Les folioles s'affinent et s'écartent vers le bord.
+            if (across > 0.10 && gap > mix(1.2, mix(0.95, 0.50, smoothstep(0.10, 1.0, across)), fine)) {
+                discard;
+            }
+            // Chaque foliole est pliée en gouttière : claire sur l'axe, sombre au pli.
+            let fold = mix(1.0, 0.70 + 0.45 * (1.0 - gap), fine);
+            let tone = 0.85 + 0.30 * atmo_hash(vec2<f32>(floor(along), floor(p.z * 0.02)));
+            albedo = albedo * fold * mix(1.0, tone, fine);
+            occl = 1.0 - 0.30 * gap * fine;
+            sheen = 0.22 * fine;
+        } else if (mat > 0.70 && mat < 0.81) {
+            // ── Masse de feuillage : la boule lisse devient un amas de feuilles.
+            let f = mat_tex(p, 5.0, dist);
+            // Silhouette déchiquetée : plus on regarde la masse de biais,
+            // plus elle est trouée ; de face elle reste presque pleine.
+            let v = normalize(camera.view_pos.xyz - in.world);
+            let rim = 1.0 - abs(dot(n, v));
+            if (f.r < mix(0.30, 0.60, rim) * fine) {
+                discard;
+            }
+            // Feuilles nettes : taches claires séparées par des ombres.
+            let leaf = smoothstep(0.38, 0.58, f.r);
+            albedo = albedo * mix(1.0, 0.40 + 1.00 * leaf, fine);
+            occl = occl * mix(1.0, 0.55 + 0.45 * leaf, fine);
+            // Chaque feuille a son orientation : la lumière accroche par touches.
+            n = normalize(n + (f.gba - 0.5) * 2.4 * fine);
+            sheen = 0.14 * fine * leaf;
+        } else if (mat > 0.50 && mat <= 0.70) {
+            // ── Écorce : le relief des sillons accroche la lumière.
+            let groove = s.big.r * 0.65 + s.big.g * 0.35;
+            n = normalize(n + vec3<f32>(n.y, -n.x, 0.0) * (groove - 0.5) * 1.6 * fine);
+        } else if (mat <= 0.50) {
+            // ── Roche : grain, fissures, lichen.
+            let f = mat_tex(p, 2.2, dist);
+            let crack = (1.0 - smoothstep(0.0, 0.035, abs(s.big.g - 0.5))) * fine;
+            albedo = albedo * mix(1.0, 0.66 + 0.68 * f.r, fine);
+            albedo = mix(albedo, albedo * 0.22, crack * 0.8);
+            // Lichen clair par plaques.
+            albedo = mix(albedo, vec3<f32>(0.32, 0.33, 0.20), smoothstep(0.62, 0.74, s.big.b) * 0.40 * fine);
+            // Micro-relief : la normale suit le grain.
+            n = normalize(n + vec3<f32>(f.g - 0.5, f.b - 0.5, 0.0) * 1.8 * fine);
+            occl = occl * (1.0 - 0.5 * crack);
+            sheen = 0.05 * fine;
+        }
+    }
+
+    // Reflet du soleil sur les feuilles vernies et la roche.
+    var spec = 0.0;
+    if (sheen > 0.0) {
+        let l = atmo_sun(camera.time_info, params.sun_dir.xyz);
+        let v = normalize(camera.view_pos.xyz - in.world);
+        spec = pow(max(dot(n, normalize(l + v)), 0.0), 24.0) * sheen;
+    }
+    let col = scenery_light(albedo, n, occl, in.sunlit, in.glow, spec);
+    return vec4<f32>(col * in.veil.a + in.veil.rgb, 1.0);
 }

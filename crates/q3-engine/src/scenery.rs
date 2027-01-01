@@ -73,9 +73,27 @@ fn rnd(seed: u32, i: u32) -> f32 {
     hash(i as i32, (i >> 3) as i32 ^ 0x51, seed)
 }
 
-#[derive(Default)]
+/// Matière d'un sommet, portée par l'alpha de sa couleur et lue par
+/// `scenery.wgsl` : brin ou palme (défaut), masse de feuillage, écorce,
+/// roche.
+const MAT_BLADE: u8 = 255;
+/// Palme ou fronde : le shader y découpe des folioles.
+const MAT_FROND: u8 = 230;
+/// Touffe de feuilles : carré que le shader découpe en bouquet.
+const MAT_TUFT: u8 = 215;
+const MAT_CANOPY: u8 = 200;
+const MAT_BARK: u8 = 150;
+const MAT_ROCK: u8 = 100;
+
 struct MeshBuilder {
     mesh: SceneryMesh,
+    mat: u8,
+}
+
+impl Default for MeshBuilder {
+    fn default() -> Self {
+        Self { mesh: SceneryMesh::default(), mat: MAT_BLADE }
+    }
 }
 
 impl MeshBuilder {
@@ -86,7 +104,7 @@ impl MeshBuilder {
             pos: [p.x, p.y, p.z],
             sway,
             normal: [n.x, n.y, n.z],
-            color: [q(c[0]), q(c[1]), q(c[2]), 255],
+            color: [q(c[0]), q(c[1]), q(c[2]), self.mat],
         });
         (self.mesh.vertices.len() - 1) as u32
     }
@@ -105,6 +123,7 @@ impl MeshBuilder {
     /// sections horizontales à `sides` côtés, normales lissées.
     fn tube(&mut self, rings: &[(Vec3, f32, Rgb, f32)], sides: u32) {
         let base = self.mesh.vertices.len() as u32;
+        let before = std::mem::replace(&mut self.mat, MAT_BARK);
         for &(center, radius, color, sway) in rings {
             for s in 0..sides {
                 let a = s as f32 / sides as f32 * std::f32::consts::TAU;
@@ -122,12 +141,14 @@ impl MeshBuilder {
                 self.mesh.indices.extend_from_slice(&[a, b, d, a, d, c]);
             }
         }
+        self.mat = before;
     }
 
     /// Cône ouvert (houppier de filao) : `sides` triangles plats.
     #[allow(clippy::too_many_arguments)]
     fn cone(&mut self, base_z: f32, top_z: f32, radius: f32, sides: u32, lo: Rgb, hi: Rgb, sway: f32) {
         let tip = Vec3::new(0.0, 0.0, top_z);
+        let before = std::mem::replace(&mut self.mat, MAT_CANOPY);
         for s in 0..sides {
             let a0 = s as f32 / sides as f32 * std::f32::consts::TAU;
             let a1 = (s + 1) as f32 / sides as f32 * std::f32::consts::TAU;
@@ -137,6 +158,7 @@ impl MeshBuilder {
             let lo_s = lo.map(|v| v * shade);
             self.tri([p0, p1, tip], [lo_s, lo_s, hi], [sway * 0.4, sway * 0.4, sway]);
         }
+        self.mat = before;
     }
 
     /// Masse arrondie (icosphère déformée) : houppier, buisson, rocher.
@@ -171,20 +193,69 @@ impl MeshBuilder {
                 (p, n, mix_rgb(lo, hi, h).map(|v| v * tone), sway * (0.4 + 0.6 * h))
             })
             .collect();
-        if flat {
-            for f in &faces {
-                let [a, b, c] = f.map(|i| points[i as usize]);
-                self.tri([a.0, b.0, c.0], [a.2, b.2, c.2], [a.3, b.3, c.3]);
-            }
-        } else {
-            let base = self.mesh.vertices.len() as u32;
-            for (p, n, c, s) in &points {
-                self.vert(*p, *n, *c, *s);
-            }
-            for f in &faces {
-                self.mesh.indices.extend_from_slice(&[base + f[0], base + f[1], base + f[2]]);
-            }
+        // Roche : normales lissées, sans le biais vers le haut du
+        // feuillage — le grain et les arêtes viennent du shader.
+        let before = std::mem::replace(&mut self.mat, if flat { MAT_ROCK } else { MAT_CANOPY });
+        let base = self.mesh.vertices.len() as u32;
+        for (i, (p, n, c, s)) in points.iter().enumerate() {
+            let n = if flat { (dirs[i] / radii.max(Vec3::splat(1e-3))).normalize_or_zero() } else { *n };
+            self.vert(*p, n, *c, *s);
         }
+        for f in &faces {
+            self.mesh.indices.extend_from_slice(&[base + f[0], base + f[1], base + f[2]]);
+        }
+        self.mat = before;
+    }
+
+    /// Houppier en **bouquets** : un cœur sombre (boule réduite, qui bouche
+    /// la vue à travers l'arbre) entouré de `tufts` touffes de feuilles.
+    ///
+    /// Une touffe est un simple carré, orienté au hasard pour que la
+    /// silhouette soit faite de feuilles et non d'une sphère. Sa normale
+    /// ne suit pas le carré : elle porte l'éclairage de la **masse**
+    /// (vers l'extérieur du houppier), écartée vers chaque coin. Le shader
+    /// en tire deux choses : un modelé bombé, et — par la seule longueur
+    /// de la normale interpolée — la distance au centre de la touffe, qui
+    /// sert à la découper en rond déchiqueté sans coordonnées de texture.
+    #[allow(clippy::too_many_arguments)]
+    fn crown(&mut self, center: Vec3, radii: Vec3, tufts: u32, seed: u32, lo: Rgb, hi: Rgb, sway: f32) {
+        let dark = lo.map(|v| v * 0.55);
+        self.blob(center, radii * 0.70, 0, 0.12, seed, dark, mix_rgb(lo, hi, 0.25), sway * 0.6, false);
+        let before = std::mem::replace(&mut self.mat, MAT_TUFT);
+        let size = 0.42 * (radii.x + radii.y) * 0.5;
+        for i in 0..tufts {
+            let r = |k: u32| rnd(seed ^ 0x51ED, i * 8 + k);
+            // Spirale de Fibonacci, du dessous du houppier (z = -0,45) au sommet.
+            let z = -0.45 + 1.45 * (i as f32 + 0.5) / tufts as f32;
+            let ang = i as f32 * 2.399_963 + r(0) * 0.9;
+            let ring = (1.0 - z * z).max(0.0).sqrt();
+            let d = Vec3::new(ring * ang.cos(), ring * ang.sin(), z);
+            let pos = center + d * radii * (0.86 + 0.22 * r(1));
+            // Plan du carré : entre « face à l'extérieur » et le hasard.
+            let wild = Vec3::new(r(2) - 0.5, r(3) - 0.5, r(4) - 0.5) * 1.9;
+            let g = (d + wild).normalize_or(Vec3::Z);
+            let t = g.cross(if g.z.abs() < 0.9 { Vec3::Z } else { Vec3::X }).normalize_or(Vec3::X);
+            let bt = g.cross(t);
+            // Repère d'éclairage : celui de la masse, tiré vers le haut.
+            let l = ((d / radii.max(Vec3::splat(1e-3))).normalize_or(Vec3::Z) + Vec3::Z * 0.3).normalize_or(Vec3::Z);
+            let lt = l.cross(if l.z.abs() < 0.9 { Vec3::Z } else { Vec3::X }).normalize_or(Vec3::X);
+            let lb = l.cross(lt);
+            let h = d.z * 0.5 + 0.5;
+            let tone = 0.85 + 0.30 * r(5);
+            let color = mix_rgb(lo, hi, h).map(|v| v * tone);
+            let half = size * (0.80 + 0.45 * r(6));
+            let first = self.mesh.vertices.len() as u32;
+            for (u, v) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                self.vert(
+                    pos + (t * u + bt * v) * half,
+                    l + (lt * u + lb * v) * 0.5,
+                    color,
+                    sway * (0.5 + 0.6 * h) + 0.6,
+                );
+            }
+            self.mesh.indices.extend_from_slice(&[first, first + 1, first + 2, first, first + 2, first + 3]);
+        }
+        self.mat = before;
     }
 
     /// Palme / fronde : ruban en V qui part de `base` vers `dir`, monte
@@ -205,6 +276,9 @@ impl MeshBuilder {
     ) {
         let side = Vec3::new(-dir.y, dir.x, 0.0);
         let first = self.mesh.vertices.len() as u32;
+        // Folioles sur les grandes palmes seulement : une feuille étroite
+        // (bambou, vacoa) serait réduite à sa nervure.
+        let before = std::mem::replace(&mut self.mat, if width >= 12.0 { MAT_FROND } else { MAT_BLADE });
         for k in 0..=segs {
             let t = k as f32 / segs as f32;
             let spine = base + dir * (length * t) + Vec3::Z * (length * (rise * t - droop * t * t));
@@ -225,6 +299,7 @@ impl MeshBuilder {
                 a + 1, a + 2, b + 2, a + 1, b + 2, b + 1, // moitié droite
             ]);
         }
+        self.mat = before;
     }
 
     fn finish(self) -> SceneryMesh {
@@ -392,12 +467,12 @@ fn mesh_tree(canopy_lo: Rgb, canopy_hi: Rgb, detail: bool) -> SceneryMesh {
     b.tube(&trunk, 6);
     // Trois charpentières vers les masses de feuillage.
     let crowns = [
-        (Vec3::new(55.0, 10.0, 160.0), Vec3::new(72.0, 66.0, 44.0), 1),
-        (Vec3::new(-45.0, 40.0, 170.0), Vec3::new(68.0, 62.0, 42.0), 1),
-        (Vec3::new(-20.0, -55.0, 150.0), Vec3::new(60.0, 58.0, 38.0), 0),
-        (Vec3::new(5.0, 5.0, 200.0), Vec3::new(58.0, 56.0, 36.0), 0),
+        (Vec3::new(55.0, 10.0, 160.0), Vec3::new(72.0, 66.0, 44.0), 24),
+        (Vec3::new(-45.0, 40.0, 170.0), Vec3::new(68.0, 62.0, 42.0), 22),
+        (Vec3::new(-20.0, -55.0, 150.0), Vec3::new(60.0, 58.0, 38.0), 18),
+        (Vec3::new(5.0, 5.0, 200.0), Vec3::new(58.0, 56.0, 36.0), 18),
     ];
-    for (i, (c, radii, level)) in crowns.iter().enumerate() {
+    for (i, (c, radii, tufts)) in crowns.iter().enumerate() {
         if i < 3 {
             let limb = [
                 (Vec3::new(0.0, 0.0, 100.0), 4.5, BARK, 0.8),
@@ -405,7 +480,7 @@ fn mesh_tree(canopy_lo: Rgb, canopy_hi: Rgb, detail: bool) -> SceneryMesh {
             ];
             b.tube(&limb, 4);
         }
-        b.blob(*c, *radii, *level, 0.16, 40 + i as u32, canopy_lo, canopy_hi, 2.4, false);
+        b.crown(*c, *radii, *tufts, 40 + i as u32, canopy_lo, canopy_hi, 2.4);
     }
     b.finish()
 }
@@ -426,9 +501,9 @@ fn mesh_tall_tree(detail: bool) -> SceneryMesh {
         (Vec3::new(-1.0, 2.0, 205.0), 4.0, bark, 1.6),
     ];
     b.tube(&trunk, 5);
-    b.blob(Vec3::new(6.0, 4.0, 205.0), Vec3::new(50.0, 47.0, 40.0), 1, 0.16, 72, lo, hi, 2.6, false);
-    b.blob(Vec3::new(-8.0, -6.0, 252.0), Vec3::new(38.0, 36.0, 32.0), 0, 0.16, 73, lo, hi, 3.2, false);
-    b.blob(Vec3::new(30.0, -22.0, 168.0), Vec3::new(34.0, 32.0, 24.0), 0, 0.16, 74, lo, hi, 2.0, false);
+    b.crown(Vec3::new(6.0, 4.0, 205.0), Vec3::new(50.0, 47.0, 40.0), 26, 72, lo, hi, 2.6);
+    b.crown(Vec3::new(-8.0, -6.0, 252.0), Vec3::new(38.0, 36.0, 32.0), 18, 73, lo, hi, 3.2);
+    b.crown(Vec3::new(30.0, -22.0, 168.0), Vec3::new(34.0, 32.0, 24.0), 14, 74, lo, hi, 2.0);
     b.finish()
 }
 
@@ -450,12 +525,12 @@ fn mesh_tamarin(detail: bool) -> SceneryMesh {
     ];
     b.tube(&trunk, 5);
     let plates = [
-        (Vec3::new(66.0, -24.0, 126.0), Vec3::new(74.0, 62.0, 17.0), 1),
-        (Vec3::new(-34.0, -58.0, 138.0), Vec3::new(64.0, 56.0, 15.0), 0),
-        (Vec3::new(4.0, 44.0, 116.0), Vec3::new(60.0, 52.0, 14.0), 0),
-        (Vec3::new(18.0, -16.0, 156.0), Vec3::new(50.0, 46.0, 13.0), 0),
+        (Vec3::new(66.0, -24.0, 126.0), Vec3::new(74.0, 62.0, 17.0), 24),
+        (Vec3::new(-34.0, -58.0, 138.0), Vec3::new(64.0, 56.0, 15.0), 20),
+        (Vec3::new(4.0, 44.0, 116.0), Vec3::new(60.0, 52.0, 14.0), 18),
+        (Vec3::new(18.0, -16.0, 156.0), Vec3::new(50.0, 46.0, 13.0), 16),
     ];
-    for (i, (c, radii, level)) in plates.iter().enumerate() {
+    for (i, (c, radii, tufts)) in plates.iter().enumerate() {
         if i < 3 {
             let limb = [
                 (Vec3::new(30.0, -10.0, 72.0), 4.0, bark, 0.7),
@@ -463,7 +538,7 @@ fn mesh_tamarin(detail: bool) -> SceneryMesh {
             ];
             b.tube(&limb, 4);
         }
-        b.blob(*c, *radii, *level, 0.15, 82 + i as u32, lo, hi, 2.2, false);
+        b.crown(*c, *radii, *tufts, 82 + i as u32, lo, hi, 2.2);
     }
     b.finish()
 }
@@ -483,9 +558,9 @@ fn mesh_mango(detail: bool) -> SceneryMesh {
         (Vec3::new(0.0, 0.0, 78.0), 9.0, BARK, 0.5),
     ];
     b.tube(&trunk, 6);
-    b.blob(Vec3::new(0.0, 0.0, 128.0), Vec3::new(104.0, 98.0, 70.0), 1, 0.13, 92, lo, hi, 1.8, false);
-    b.blob(Vec3::new(52.0, 30.0, 96.0), Vec3::new(66.0, 60.0, 40.0), 0, 0.14, 93, lo, hi, 1.4, false);
-    b.blob(Vec3::new(-56.0, -24.0, 100.0), Vec3::new(62.0, 58.0, 40.0), 0, 0.14, 94, lo, hi, 1.4, false);
+    b.crown(Vec3::new(0.0, 0.0, 128.0), Vec3::new(104.0, 98.0, 70.0), 44, 92, lo, hi, 1.8);
+    b.crown(Vec3::new(52.0, 30.0, 96.0), Vec3::new(66.0, 60.0, 40.0), 22, 93, lo, hi, 1.4);
+    b.crown(Vec3::new(-56.0, -24.0, 100.0), Vec3::new(62.0, 58.0, 40.0), 22, 94, lo, hi, 1.4);
     b.finish()
 }
 
@@ -593,6 +668,12 @@ fn mesh_vacoa(detail: bool) -> SceneryMesh {
     b.finish()
 }
 
+/// Agrandissement général des arbres (1 = taille des modèles).
+const TREE_SIZE: f32 = 2.5;
+/// Part des emplacements d'arbre conservés : les arbres étant plus
+/// grands, on en garde moins pour que les bois restent aérés.
+const TREE_KEEP: f32 = 0.5;
+
 fn build_kinds() -> Vec<SceneryKind> {
     let kind = |name, mesh, far, max_dist, radius| SceneryKind { name, mesh, far, max_dist, radius };
     let tree_lo = [0.05, 0.15, 0.06];
@@ -601,7 +682,7 @@ fn build_kinds() -> Vec<SceneryKind> {
     let palm_trunk = [0.46, 0.40, 0.32];
     vec![
         kind("herbe", mesh_tuft(13, 17.0, 15.0, 1.1, [0.10, 0.24, 0.07], [0.40, 0.60, 0.22], 3), None, 1150.0, 32.0),
-        kind("canne", mesh_tuft(10, 92.0, 15.0, 2.0, [0.22, 0.34, 0.08], [0.62, 0.72, 0.28], 5), None, 2600.0, 130.0),
+        kind("canne", mesh_tuft(10, 46.0, 15.0, 2.0, [0.22, 0.34, 0.08], [0.62, 0.72, 0.28], 5), None, 2600.0, 130.0),
         kind("buisson", mesh_bush(1), Some((mesh_bush(0), 1300.0)), 3600.0, 60.0),
         kind("rocher", mesh_rock(1), Some((mesh_rock(0), 1500.0)), 4500.0, 40.0),
         kind(
@@ -801,7 +882,7 @@ fn shadow_masses(kind: u16) -> &'static [(f32, f32, f32)] {
 
 /// Marge autour d'un rectangle pour ne manquer aucune ombre qui y tombe
 /// (plus grand rayon + plus grand décalage, à l'échelle max).
-const SHADOW_REACH: f32 = 340.0;
+const SHADOW_REACH: f32 = 340.0 * TREE_SIZE;
 
 /// Générateur du décor de l'île. **Fonction pure du lieu** : ce qui
 /// pousse sur un site ne dépend que de ses coordonnées, donc un secteur
@@ -1027,6 +1108,9 @@ impl Generator {
         if s.slope > 0.42 || s.rock > 0.6 {
             return None;
         }
+        if rng.f() > TREE_KEEP {
+            return None;
+        }
         let roll = rng.f();
         // (type, échelle, rayon du tronc, hauteur) de l'arbre retenu.
         let mut pick: Option<(u16, f32, f32, f32)> = None;
@@ -1080,6 +1164,8 @@ impl Generator {
             }
         }
         let (kind, scale, trunk_r, height) = pick?;
+        // Grands arbres : une canopée qui domine nettement le joueur.
+        let scale = scale * TREE_SIZE;
         if self.on_track(s.x, s.y, 30.0) {
             return None;
         }
@@ -1504,7 +1590,7 @@ mod tests {
         let stamps = g.shade_stamps([p.x - 1500.0, p.y - 1500.0], [p.x + 1500.0, p.y + 1500.0]);
         assert!(stamps.len() > 20, "presque aucune ombre : {}", stamps.len());
         for [_, _, r, density] in &stamps {
-            assert!(*r >= 11.0 && *r < 200.0 && *density > 0.3 && *density < 0.95);
+            assert!(*r >= 11.0 && *r < 200.0 * TREE_SIZE && *density > 0.3 && *density < 0.95);
         }
         // Rien au large.
         assert!(g.shade_stamps([140_000.0, 0.0], [141_000.0, 1000.0]).is_empty());

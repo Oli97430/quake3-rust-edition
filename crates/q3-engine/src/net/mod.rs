@@ -309,6 +309,9 @@ async fn io_task(
 pub struct NetRuntime {
     pub mode: NetMode,
     inner: Inner,
+    /// Hôte : son propre joueur, client de son serveur par la boucle
+    /// locale (mêmes paquets et même code qu'un joueur distant).
+    local: Option<ClientState>,
     /// Évènements à drainer côté HUD / console.
     events: Vec<NetEvent>,
 }
@@ -398,11 +401,36 @@ impl NetRuntime {
                 }
             }
         };
+        let local = match (&mode, &inner) {
+            (NetMode::Server { bind_addr, .. }, Inner::Server(_)) => {
+                let target = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), bind_addr.port());
+                match NetIo::bind("127.0.0.1:0".parse().unwrap()) {
+                    Ok(io) => Some(ClientState::new(target, io, userinfo.clone())),
+                    Err(e) => {
+                        warn!("net: joueur local de l'hôte indisponible ({e}) — l'hôte reste hors match");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         Self {
             mode,
             inner,
+            local,
             events: Vec::new(),
         }
+    }
+
+    /// Ce jeu applique-t-il les snapshots d'un serveur ? Vrai pour un
+    /// client, une démo, et pour l'hôte (client de son propre serveur).
+    pub fn plays_client(&self) -> bool {
+        self.mode.is_client() || self.local.is_some()
+    }
+
+    /// Hôte : un match Battle Royale est-il en cours côté serveur ?
+    pub fn server_br_active(&self) -> bool {
+        matches!(&self.inner, Inner::Server(state) if state.br.is_some())
     }
 
     /// Statistiques compteurs (in, out) — pour overlay debug. `None` en solo.
@@ -426,10 +454,32 @@ impl NetRuntime {
         state.tick(dt_sec, world);
     }
 
+    /// Mode serveur : sert la carte terrain `terrain`, avec `spawns`
+    /// comme points d'apparition. Sans effet hors mode serveur.
+    pub fn set_server_terrain(&mut self, terrain: std::sync::Arc<q3_terrain::Terrain>, spawns: Vec<q3_math::Vec3>) {
+        if let Inner::Server(state) = &mut self.inner {
+            state.terrain = Some(terrain);
+            state.terrain_spawns = spawns;
+        }
+    }
+
+    /// Démarre (`Some`) ou arrête (`None`) le match Battle Royale servi
+    /// aux clients. Sans effet hors mode serveur.
+    /// Renvoie l'annonce telle que les clients la recevront (horodatée).
+    pub fn set_server_br(&mut self, setup: Option<server::BrSetup>) -> Option<q3_net::BrMatchInfo> {
+        let Inner::Server(state) = &mut self.inner else { return None };
+        state.set_br_match(setup);
+        state.br.as_ref().map(|b| b.info)
+    }
+
     /// Une frame client. `input` peut être `None` (menu / console / pas
     /// encore d'input traité) — dans ce cas on continue le handshake et
     /// on draine, mais on n'envoie pas d'UserCmd.
     pub fn tick_client(&mut self, dt_sec: f32, input: Option<&LocalInput>) {
+        if let Some(local) = self.local.as_mut() {
+            local.tick(dt_sec, input);
+            return;
+        }
         match &mut self.inner {
             Inner::Client(state) => state.tick(dt_sec, input),
             Inner::Demo(player, queue) => {
@@ -450,6 +500,9 @@ impl NetRuntime {
     /// snapshot n'est arrivée depuis le dernier appel. La struct retournée
     /// inclut aussi les `UserCmd` à rejouer pour la prédiction.
     pub fn take_client_snapshot(&mut self) -> Option<PredictionInputs> {
+        if let Some(local) = self.local.as_mut() {
+            return local.take_latest_snapshot();
+        }
         match &mut self.inner {
             Inner::Client(c) => c.take_latest_snapshot(),
             Inner::Demo(_, queue) => queue.pop_front(),
@@ -465,6 +518,9 @@ impl NetRuntime {
 
     /// Étape de la connexion client — utile pour le HUD (« Connecting… »).
     pub fn client_stage(&self) -> Option<&ClientStage> {
+        if let Some(local) = self.local.as_ref() {
+            return Some(&local.stage);
+        }
         match &self.inner {
             Inner::Client(c) => Some(&c.stage),
             _ => None,
@@ -619,6 +675,7 @@ mod tests {
                 gametype: GameType::FreeForAll,
                 friendly_fire: true,
             },
+            local: None,
             inner: Inner::Server(ServerState::new(server_addr, 4, server_io)),
             events: Vec::new(),
         };
@@ -682,6 +739,7 @@ mod tests {
                 gametype: GameType::FreeForAll,
                 friendly_fire: true,
             },
+            local: None,
             inner: Inner::Server(ServerState::new(server_addr, 4, server_io)),
             events: Vec::new(),
         };

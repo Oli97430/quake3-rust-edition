@@ -89,6 +89,8 @@ pub struct LocalInput {
     pub walk: bool,
     pub fire: bool,
     pub use_holdable: bool,
+    /// Touche d'action (monter dans un véhicule / en descendre).
+    pub use_action: bool,
     pub view_pitch: f32,
     pub view_yaw: f32,
     pub view_roll: f32,
@@ -107,6 +109,9 @@ impl LocalInput {
         }
         if self.crouch {
             b |= q3_net::buttons::CROUCH;
+        }
+        if self.use_action {
+            b |= q3_net::buttons::USE;
         }
         if self.walk {
             b |= q3_net::buttons::WALK;
@@ -700,6 +705,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         };
         state.on_snapshot(snap);
 
@@ -734,6 +740,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         });
 
         let rtt = state.last_rtt_ms.expect("RTT mesuré");
@@ -773,6 +780,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         };
         let payload = snap.encode().unwrap();
         // Simule un paquet entrant via NetChannel pour passer dans le
@@ -822,6 +830,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         });
         let p = state.take_latest_snapshot().unwrap();
         let nums: Vec<u32> = p.cmds_to_replay.iter().map(|c| c.cmd_number).collect();
@@ -837,6 +846,7 @@ mod tests {
             pickups: vec![],
             events: vec![],
             players_info: vec![],
+            br: None,
         });
         let p = state.take_latest_snapshot().unwrap();
         let nums: Vec<u32> = p.cmds_to_replay.iter().map(|c| c.cmd_number).collect();

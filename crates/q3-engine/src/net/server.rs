@@ -318,6 +318,14 @@ const PICKUP_RADIUS: f32 = 30.0;
 
 /// État d'un joueur connecté, vu côté serveur.
 pub struct ServerSlot {
+    /// Battle Royale : largage en cours, véhicule conduit, horloge de
+    /// l'avion (copiée à chaque tick), touche d'action tenue (front
+    /// montant), éliminé du match en cours.
+    pub drop: Option<crate::skydive::Skydive>,
+    pub driving: Option<usize>,
+    pub br_clock: f32,
+    pub use_held: bool,
+    pub br_out: bool,
     pub addr: SocketAddr,
     pub slot_id: u8,
     pub name: String,
@@ -478,6 +486,11 @@ impl ServerSlot {
             // (jump notamment) se font appliquer avec dt=1ms et le
             // joueur semble figé sur place côté snapshot.
             cmd_budget_ms: MAX_USERCMD_BUDGET_MS_PER_SEC as f32,
+            drop: None,
+            driving: None,
+            br_clock: 0.0,
+            use_held: false,
+            br_out: false,
             powerups: 0,
             powerup_until: [None; POWERUP_COUNT],
             regen_accum: 0.0,
@@ -614,6 +627,12 @@ impl ServerSlot {
         }
         if self.spectator {
             flags |= player_flags::SPECTATOR;
+        }
+        if self.drop.is_some() {
+            flags |= player_flags::DROP;
+        }
+        if self.driving.is_some() {
+            flags |= player_flags::DRIVING;
         }
         PlayerState {
             slot: self.slot_id,
@@ -909,6 +928,9 @@ struct ProjectileImpact {
     pub normal: Vec3,
     pub owner: u8,
     pub kind: EntityKindWire,
+    /// Joueur percuté de plein fouet : il prend toujours les dégâts
+    /// directs, même si le souffle est plus petit que son gabarit.
+    pub direct: Option<u8>,
 }
 
 /// Projectile autoritatif côté serveur. État minimal pour la v1 :
@@ -934,7 +956,169 @@ struct ServerProjectile {
 }
 
 /// État global du serveur — handshake + slots + scheduler snapshot.
+/// Sol sur lequel le serveur déplace un joueur : collision BSP d'une
+/// arène, ou relief d'une carte terrain (île de la Réunion).
+#[derive(Clone, Copy)]
+enum Ground<'a> {
+    Bsp(&'a CollisionWorld),
+    Terrain(&'a q3_terrain::Terrain),
+}
+
+impl Ground<'_> {
+    /// Premier obstacle du décor sur le rayon : (distance, point d'impact).
+    /// Rien avant `range` → `(range, bout du rayon)`.
+    fn trace(self, origin: Vec3, dir: Vec3, range: f32) -> (f32, Vec3) {
+        match self {
+            Ground::Bsp(collision) => {
+                let end = origin + dir * range;
+                let hit = collision.trace_ray(origin, end, Contents::MASK_PLAYERSOLID);
+                if hit.fraction < 1.0 {
+                    (hit.fraction * range, hit.end_pos)
+                } else {
+                    (range, end)
+                }
+            }
+            Ground::Terrain(terrain) => {
+                // Marche le long du rayon jusqu'à passer sous le relief
+                // (pas de 40 u, portée utile bornée à 8 000 u).
+                let reach = range.min(8000.0);
+                let mut d = 40.0;
+                while d < reach {
+                    let p = origin + dir * d;
+                    if p.z < terrain.height_at(p.x, p.y) {
+                        return (d, p);
+                    }
+                    d += 40.0;
+                }
+                (range, origin + dir * range)
+            }
+        }
+    }
+
+    /// Premier contact d'un projectile avec le décor entre deux positions
+    /// successives : (fraction du segment, point d'impact, normale).
+    fn segment_hit(self, from: Vec3, to: Vec3) -> Option<(f32, Vec3, Vec3)> {
+        match self {
+            Ground::Bsp(collision) => {
+                let hit = collision.trace_ray(from, to, Contents::MASK_PLAYERSOLID);
+                (hit.fraction < 1.0).then_some((hit.fraction, hit.end_pos, hit.plane_normal))
+            }
+            Ground::Terrain(terrain) => {
+                // Déjà sous la surface : `trace_ray` ne voit que les
+                // passages de dessus à dessous.
+                if from.z < terrain.height_at(from.x, from.y) {
+                    return Some((0.0, from, terrain.normal_at(from.x, from.y)));
+                }
+                let hit = terrain.trace_ray(from, to);
+                (hit.fraction < 1.0).then_some((hit.fraction, hit.end_pos, hit.plane_normal))
+            }
+        }
+    }
+}
+
+/// Ce qu'un objet de caisse donne au joueur qui le ramasse.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BrGrant {
+    /// Munitions pour l'emplacement d'arme `slot` (une arme = ses munitions :
+    /// en réseau, chaque joueur porte déjà toutes les armes).
+    Ammo { slot: u8, amount: i16 },
+    Health { amount: i16, cap: i16 },
+    Armor(i16),
+    /// Recharge de jetpack (bonus de vol).
+    Flight,
+}
+
+/// Caisse de butin côté serveur : objets posés autour d'elle, cachés
+/// tant qu'elle est fermée.
+#[derive(Debug, Clone)]
+pub struct BrCrate {
+    pub pos: Vec3,
+    pub items: Vec<(Vec3, BrGrant)>,
+    pub opened: bool,
+    pub taken: Vec<bool>,
+}
+
+/// Tout ce que l'hôte fournit au serveur pour un match Battle Royale.
+pub struct BrSetup {
+    pub info: q3_net::BrMatchInfo,
+    /// Avion de largage (trajet).
+    pub plane: crate::skydive::Skydive,
+    pub crates: Vec<BrCrate>,
+    pub vehicles: Vec<crate::vehicle::Vehicle>,
+}
+
+/// Match Battle Royale simulé par le serveur.
+pub struct BrServer {
+    pub info: q3_net::BrMatchInfo,
+    pub ring: q3_terrain::br::RingShrink,
+    /// Reliquat fractionnaire des dégâts de tempête.
+    carry: f32,
+    plane: crate::skydive::Skydive,
+    /// Secondes écoulées depuis le décollage.
+    clock: f32,
+    crates: Vec<BrCrate>,
+    vehicles: Vec<crate::vehicle::Vehicle>,
+    /// Position de départ de chaque véhicule : seuls ceux qui ont bougé
+    /// sont envoyés aux clients (les autres se déduisent de la graine).
+    homes: Vec<Vec3>,
+    busy: Vec<bool>,
+    /// Plus grand nombre de joueurs vivants vu pendant le match.
+    peak_alive: usize,
+}
+
+/// Rayon d'ouverture d'une caisse et de ramassage d'un objet (u).
+const BR_CRATE_OPEN_RADIUS: f32 = 110.0;
+const BR_LOOT_RADIUS: f32 = 40.0;
+/// Portée verticale du ramassage (un joueur qui saute ramasse quand même).
+const BR_LOOT_VERT_REACH: f32 = 90.0;
+/// Fenêtre d'embarquement : un joueur qui se connecte dans les premières
+/// secondes du match monte dans l'avion ; après, il apparaît au sol.
+const BR_BOARDING_SEC: f32 = 25.0;
+
+/// Installe un joueur dans l'avion de largage (sièges décalés par slot,
+/// comme les bots de l'hôte).
+fn board_plane(slot: &mut ServerSlot, plane: &crate::skydive::Skydive, clock: f32) {
+    let mut sky = plane.clone();
+    sky.ride(clock);
+    let h = sky.heading();
+    let i = slot.slot_id as usize;
+    let seat = h * (((i / 4) % 6 + 1) as f32 * 88.0) + Vec3::new(h.y, -h.x, 0.0) * ((i % 4) as f32 - 1.5) * 72.0;
+    slot.player.origin = sky.plane_at(clock).unwrap_or_else(|| sky.start()) + seat;
+    slot.player.velocity = Vec3::ZERO;
+    slot.player.on_ground = false;
+    slot.driving = None;
+    slot.br_out = false;
+    slot.drop = Some(sky);
+}
+
+/// Anneau d'un match Battle Royale, reconstruit à partir de ses
+/// paramètres réseau — la même construction côté hôte, serveur et client.
+pub fn br_ring_for(info: &q3_net::BrMatchInfo, terrain: &std::sync::Arc<q3_terrain::Terrain>) -> q3_terrain::br::RingShrink {
+    let phases = if info.island {
+        q3_terrain::br::island_br_phases(info.radius)
+    } else {
+        q3_terrain::br::zone_br_phases(info.radius)
+    };
+    let land = terrain.clone();
+    let center = Vec3::new(info.center[0], info.center[1], 0.0);
+    q3_terrain::br::RingShrink::in_zone(phases, center, info.seed, move |x, y| br_walkable(&land, x, y))
+}
+
+/// Terre ferme praticable (hors mer, pente modérée) — critère des
+/// centres d'anneau.
+pub fn br_walkable(terrain: &q3_terrain::Terrain, x: f32, y: f32) -> bool {
+    terrain.height_at(x, y) > terrain.meta.water_level + 3.0
+        && terrain.normal_at(x, y).z >= q3_game::movement::TERRAIN_MAX_WALK_SLOPE + 0.08
+}
+
 pub struct ServerState {
+    /// Carte terrain servie (à la place d'un `World` BSP) et points
+    /// d'apparition des joueurs sur ce terrain.
+    pub terrain: Option<std::sync::Arc<q3_terrain::Terrain>>,
+    pub terrain_spawns: Vec<Vec3>,
+    /// Match Battle Royale en cours : paramètres diffusés aux clients,
+    /// anneau simulé ici (dégâts hors zone) et reliquat de dégâts.
+    pub br: Option<BrServer>,
     pub bind_addr: SocketAddr,
     pub max_clients: u8,
     pub io: Option<NetIo>,
@@ -1054,6 +1238,9 @@ impl ServerState {
             pending_events: Vec::new(),
             pickups: Vec::new(),
             pickups_loaded: false,
+            terrain: None,
+            terrain_spawns: Vec::new(),
+            br: None,
             match_started_at: Instant::now(),
             match_winner: None,
             intermission_until: None,
@@ -1140,13 +1327,15 @@ impl ServerState {
         }
 
         // 2. Tick des projectiles — intégration de position avec
-        //    collision BSP : on cast un ray entre origin et next, si
-        //    impact monde on retire le projectile (les dégâts sont
-        //    appliqués dans le même tick). Sans collision world chargé
-        //    on tombe en mode « ligne droite + timeout ».
-        match world {
-            Some(w) => self.tick_projectiles_with_collision(dt_sec, &w.collision),
-            None => self.tick_projectiles_no_collision(dt_sec),
+        //    collision (BSP, ou relief d'une carte terrain) : on cast un
+        //    ray entre origin et next, si impact monde on retire le
+        //    projectile (les dégâts sont appliqués dans le même tick).
+        //    Sans aucune carte, mode « ligne droite + timeout ».
+        let terrain = self.terrain.clone();
+        match (world, terrain.as_deref()) {
+            (Some(w), _) => self.tick_projectiles_with_collision(dt_sec, Ground::Bsp(&w.collision)),
+            (None, Some(t)) => self.tick_projectiles_with_collision(dt_sec, Ground::Terrain(t)),
+            (None, None) => self.tick_projectiles_no_collision(dt_sec),
         }
 
         // 2.bis. Init pickups au premier tick avec un world. Idempotent
@@ -1167,6 +1356,11 @@ impl ServerState {
 
         // 2.quater. Pickups : detect ramassage + respawn.
         self.tick_pickups();
+
+        // 2.quinquies. Battle Royale : l'anneau avance, et la tempête
+        //              blesse les joueurs restés dehors.
+        self.tick_br_ring(dt_sec);
+        self.tick_br_match(dt_sec);
 
         // 2.quater bis. Powerups : décrément timers + regen tick.
         self.tick_powerups(dt_sec);
@@ -1363,6 +1557,20 @@ impl ServerState {
         }
     }
 
+    /// Point d'apparition sur la carte terrain : un par slot, regard
+    /// tourné vers le groupe.
+    fn terrain_spawn(&self, seed: u64) -> Option<(Vec3, Angles)> {
+        let n = self.terrain_spawns.len();
+        if n == 0 {
+            return None;
+        }
+        let at = self.terrain_spawns[seed as usize % n];
+        let centre = self.terrain_spawns.iter().copied().sum::<Vec3>() / n as f32;
+        let to = centre - at;
+        let yaw = if to.truncate().length() > 1.0 { to.y.atan2(to.x).to_degrees() } else { 0.0 };
+        Some((at, Angles { pitch: 0.0, yaw, roll: 0.0 }))
+    }
+
     fn try_spawn_slot(&mut self, addr: SocketAddr, connect_payload: &[u8], world: Option<&World>) {
         let Some(slot_id) = self.alloc_slot_id() else {
             warn!("net/server: serveur plein, refus de {addr}");
@@ -1384,12 +1592,31 @@ impl ServerState {
         // respawn (étape future) pour la diversité.
         let (origin, angles) = match world.and_then(|w| w.pick_spawn(slot_id as u64)) {
             Some(sp) => (sp.origin, sp.angles),
-            None => (Vec3::ZERO, Angles::ZERO),
+            None => self.terrain_spawn(slot_id as u64).unwrap_or((Vec3::ZERO, Angles::ZERO)),
         };
 
         let mut slot = ServerSlot::new(addr, slot_id, name.clone(), origin, angles);
         slot.spectator = spectator;
         slot.team = team;
+        // Match Battle Royale tout juste lancé : il embarque dans l'avion.
+        if let Some(br) = self.br.as_mut().filter(|b| !spectator && b.clock < BR_BOARDING_SEC) {
+            board_plane(&mut slot, &br.plane, br.clock);
+        }
+        // DEBUG : Q3_NET_GROUND=1 — pas de largage : le joueur apparaît à
+        // côté de la première caisse, un buggy posé juste derrière.
+        if let Some(br) = self.br.as_mut().filter(|b| !spectator && !b.crates.is_empty()) {
+            if std::env::var_os("Q3_NET_GROUND").is_some() {
+                let c = br.crates[0].pos;
+                slot.drop = None;
+                slot.player.origin = c + Vec3::new(-150.0 - slot_id as f32 * 40.0, 0.0, 40.0);
+                slot.player.velocity = Vec3::ZERO;
+                if let (Some(v), Some(land)) = (br.vehicles.first_mut(), self.terrain.as_ref()) {
+                    let at = c + Vec3::new(320.0, 0.0, 0.0);
+                    v.pos = Vec3::new(at.x, at.y, land.height_at(at.x, at.y));
+                    v.yaw = 0.0;
+                }
+            }
+        }
         let team_label = match team {
             q3_net::team::RED => ", red",
             q3_net::team::BLUE => ", blue",
@@ -1434,9 +1661,11 @@ impl ServerState {
             .values()
             .map(|s| s.to_player_state())
             .collect();
-        let entities = self.projectile_entity_states();
+        let mut entities = self.projectile_entity_states();
+        entities.extend(self.br_vehicle_states());
         let events = std::mem::take(&mut self.pending_events);
-        let pickups = self.unavailable_pickup_states();
+        let mut pickups = self.unavailable_pickup_states();
+        pickups.extend(self.br_loot_states());
         // Snapshot des players_info — tronqué à 16 octets ; cohérent avec
         // PlayerInfo. Recalculé à chaque broadcast (cheap : O(N) clone
         // de petits buffers).
@@ -1460,6 +1689,7 @@ impl ServerState {
             pickups: pickups.clone(),
             events: Vec::new(),
             players_info: players_info.clone(),
+            br: self.br.as_ref().map(|b| b.info),
         };
 
         let addrs: Vec<SocketAddr> = self.slots.keys().copied().collect();
@@ -1492,6 +1722,7 @@ impl ServerState {
                     pickups: pickups.clone(),
                     events: events.clone(),
                     players_info: players_info.clone(),
+                    br: self.br.as_ref().map(|b| b.info),
                 };
                 full.encode()
             } else {
@@ -1797,7 +2028,10 @@ impl ServerState {
                 Some(id) if tied_at_top => { let _ = id; MATCH_DRAW }
                 Some(id) => id,
             };
-            self.end_match(winner);
+            // (Battle Royale : seul le dernier debout termine le match.)
+            if self.br.is_none() {
+                self.end_match(winner);
+            }
         }
     }
 
@@ -1833,6 +2067,21 @@ impl ServerState {
 
     fn restart_match(&mut self) {
         info!("net/server: nouveau match");
+        // Le match Battle Royale précédent est terminé : retour au sol.
+        if self.br.take().is_some() {
+            let spawns: Vec<(SocketAddr, u8)> = self.slots.values().map(|s| (s.addr, s.slot_id)).collect();
+            for (addr, id) in spawns {
+                let at = self.terrain_spawn(id as u64);
+                if let (Some(s), Some((origin, angles))) = (self.slots.get_mut(&addr), at) {
+                    s.drop = None;
+                    s.driving = None;
+                    s.br_out = false;
+                    s.player.origin = origin;
+                    s.player.velocity = Vec3::ZERO;
+                    s.player.view_angles = angles;
+                }
+            }
+        }
         self.match_started_at = Instant::now();
         self.match_winner = None;
         self.intermission_until = None;
@@ -2163,7 +2412,8 @@ impl ServerState {
         let now = Instant::now();
         for slot in self.slots.values_mut() {
             let Some(t) = slot.died_at else { continue };
-            if now.duration_since(t).as_secs_f32() < RESPAWN_DELAY_SEC {
+            // (Éliminé d'un match Battle Royale : pas de retour avant la fin.)
+            if slot.br_out || now.duration_since(t).as_secs_f32() < RESPAWN_DELAY_SEC {
                 continue;
             }
             // Sélection du spawn : si on a un world, on tourne dans les
@@ -2222,21 +2472,20 @@ impl ServerState {
         self.projectiles.retain(|p| p.expire_at > now);
     }
 
-    /// Tick projectile avec collision BSP **et** détection direct-hit
-    /// joueur. Pour chaque projectile :
-    ///   1. ray-cast BSP segment origin → next
+    /// Tick projectile avec collision décor (BSP ou relief) **et**
+    /// détection direct-hit joueur. Pour chaque projectile :
+    ///   1. ray-cast décor sur le segment origin → next
     ///   2. test segment vs sphère joueur de rayon `PLAYER_HIT_RADIUS`
     ///      (skip owner)
-    ///   3. on prend le contact le plus proche (BSP ou player hit)
+    ///   3. on prend le contact le plus proche (décor ou player hit)
     ///   4. si contact → impact, on retire et on applique les dégâts
     ///   5. sinon avance.
     fn tick_projectiles_with_collision(
         &mut self,
         dt_sec: f32,
-        collision: &CollisionWorld,
+        ground: Ground<'_>,
     ) {
         let now = Instant::now();
-        let mask = Contents::MASK_PLAYERSOLID;
 
         // Snapshot des centres + slot_id des slots — utilisé pour la
         // détection de direct hit. On copie pour casser les borrows :
@@ -2264,6 +2513,7 @@ impl ServerState {
                     normal: Vec3::Z,
                     owner: p.owner,
                     kind: p.kind,
+                    direct: None,
                 });
                 removed.push(i);
                 continue;
@@ -2277,18 +2527,13 @@ impl ServerState {
             let seg = next - p.origin;
             let seg_len = seg.length();
 
-            // BSP trace (peut renvoyer fraction=1 = pas d'impact monde).
-            let bsp = collision.trace_ray(p.origin, next, mask);
-            // Distance le long du segment du contact monde.
-            let bsp_dist = if bsp.fraction < 1.0 {
-                Some(bsp.fraction * seg_len)
-            } else {
-                None
-            };
+            // Contact avec le décor, et sa distance le long du segment.
+            let world_hit = ground.segment_hit(p.origin, next);
+            let world_dist = world_hit.map(|(fraction, ..)| fraction * seg_len);
 
             // Direct-hit player : segment vs sphère(center, PLAYER_HIT_RADIUS)
             // avec skip de l'owner. On garde la plus petite distance.
-            let mut best_player: Option<(f32, u8)> = None;
+            let mut best_player: Option<(f32, Vec3, u8)> = None;
             if seg_len > 1e-3 {
                 let dir = seg / seg_len;
                 for (_addr, slot_id, center) in &player_targets {
@@ -2302,64 +2547,29 @@ impl ServerState {
                         *center,
                         PLAYER_HIT_RADIUS,
                     ) {
-                        if best_player.map_or(true, |(prev, _)| d < prev) {
-                            best_player = Some((d, *slot_id));
+                        if best_player.map_or(true, |(prev, ..)| d < prev) {
+                            best_player = Some((d, *center, *slot_id));
                         }
                     }
                 }
             }
 
-            // Détermine le contact le plus proche.
-            enum Contact {
-                None,
-                World,
-                Player(u8),
-            }
-            let contact = match (bsp_dist, best_player) {
-                (None, None) => Contact::None,
-                (Some(_), None) => Contact::World,
-                (None, Some((_, sid))) => Contact::Player(sid),
-                (Some(b), Some((pdist, sid))) => {
-                    if pdist < b {
-                        Contact::Player(sid)
-                    } else {
-                        Contact::World
-                    }
-                }
+            // Le contact le plus proche l'emporte (le décor à égalité).
+            let player_hit = best_player.filter(|(d, ..)| world_dist.map_or(true, |w| *d < w));
+            let (pos, normal) = if let Some((_, center, _)) = player_hit {
+                // Impact au point du segment le plus proche du joueur (la
+                // fin du segment peut l'avoir déjà dépassé).
+                let t = (center - p.origin).dot(seg) / seg.length_squared();
+                (p.origin + seg * t.clamp(0.0, 1.0), Vec3::Z)
+            } else if let Some((_, end, normal)) = world_hit {
+                (end, normal)
+            } else {
+                p.origin = next;
+                continue;
             };
-
-            match contact {
-                Contact::None => {
-                    p.origin = next;
-                }
-                Contact::World => {
-                    let impact_pos = bsp.end_pos;
-                    p.origin = impact_pos;
-                    impacts.push(ProjectileImpact {
-                        pos: impact_pos,
-                        normal: bsp.plane_normal,
-                        owner: p.owner,
-                        kind: p.kind,
-                    });
-                    removed.push(i);
-                }
-                Contact::Player(_sid) => {
-                    // On utilise la position EN AVANT du segment où
-                    // l'intersection a eu lieu — pour que le splash
-                    // s'applique depuis là. Aproximation : on prend
-                    // `next` (fin de segment) au lieu de calculer
-                    // exactement le hit_t. Suffisant vu que le splash
-                    // radius (120) >> imprécision de quelques unités.
-                    p.origin = next;
-                    impacts.push(ProjectileImpact {
-                        pos: next,
-                        normal: Vec3::Z,
-                        owner: p.owner,
-                        kind: p.kind,
-                    });
-                    removed.push(i);
-                }
-            }
+            p.origin = pos;
+            impacts.push(ProjectileImpact { pos, normal, owner: p.owner, kind: p.kind, direct: player_hit.map(|(.., id)| id) });
+            removed.push(i);
         }
 
         for &i in removed.iter().rev() {
@@ -2377,7 +2587,7 @@ impl ServerState {
                 EntityKindWire::Plasma => Some(ExplosionKind::Plasma),
                 EntityKindWire::Grenade => Some(ExplosionKind::Grenade),
                 EntityKindWire::Bfg => Some(ExplosionKind::Bfg),
-                EntityKindWire::Explosion => None,
+                EntityKindWire::Explosion | EntityKindWire::Vehicle => None,
             };
             if let Some(kind) = kind {
                 self.pending_events.push(ServerEvent::Explosion {
@@ -2398,13 +2608,13 @@ impl ServerState {
             EntityKindWire::Plasma => (PLASMA_SPLASH_RADIUS, PLASMA_SPLASH_DAMAGE),
             EntityKindWire::Grenade => (GRENADE_SPLASH_RADIUS, GRENADE_SPLASH_DAMAGE),
             EntityKindWire::Bfg => (BFG_SPLASH_RADIUS, BFG_SPLASH_DAMAGE),
-            EntityKindWire::Explosion => return,
+            EntityKindWire::Explosion | EntityKindWire::Vehicle => return,
         };
         let radius_sq = radius * radius;
 
         // Snapshot des positions pour itérer sans clash de borrow
         // (l'application des dégâts mute self.slots).
-        let candidates: Vec<(SocketAddr, Vec3)> = self
+        let candidates: Vec<(SocketAddr, Vec3, bool)> = self
             .slots
             .iter()
             .filter_map(|(a, s)| {
@@ -2413,23 +2623,24 @@ impl ServerState {
                 }
                 let center = s.player.origin + Vec3::Z * 24.0;
                 let dsq = (center - impact.pos).length_squared();
-                (dsq <= radius_sq).then_some((*a, center))
+                let direct = impact.direct == Some(s.slot_id);
+                (direct || dsq <= radius_sq).then_some((*a, center, direct))
             })
             .collect();
 
-        for (addr, center) in candidates {
+        for (addr, center, direct) in candidates {
             let dist = (center - impact.pos).length();
             // Falloff linéaire — Q3 fait pareil dans `G_RadiusDamage`.
             let factor = (1.0 - dist / radius).clamp(0.0, 1.0);
             let damage = (damage_at_center as f32 * factor).round() as i32;
-            if damage <= 0 {
+            if damage <= 0 && !direct {
                 continue;
             }
             // Direct-hit bonus : si le joueur est très proche du point
             // d'impact (~ player hull) on lui ajoute le direct damage
             // par-dessus le splash. Approximation acceptable de la règle
             // « rocket directe » Q3 (radius_dmg + 100).
-            let direct_bonus = if dist < PLAYER_HIT_RADIUS {
+            let direct_bonus = if direct || dist < PLAYER_HIT_RADIUS {
                 match impact.kind {
                     EntityKindWire::Rocket => ROCKET_DIRECT_DAMAGE,
                     EntityKindWire::Grenade => GRENADE_DIRECT_DAMAGE,
@@ -2476,7 +2687,7 @@ impl ServerState {
                 EntityKindWire::Plasma => WEAPON_SLOT_PLASMA,
                 EntityKindWire::Grenade => WEAPON_SLOT_GRENADE,
                 EntityKindWire::Bfg => WEAPON_SLOT_BFG,
-                EntityKindWire::Explosion => 0,
+                EntityKindWire::Explosion | EntityKindWire::Vehicle => 0,
             };
             // Knockback : push du joueur loin de l'impact. Direction =
             // (center − impact.pos), normalisé. Pour self-damage à
@@ -2574,6 +2785,201 @@ impl ServerState {
                 killer: killer_slot_id,
                 weapon,
             });
+        }
+    }
+
+    /// Démarre (ou arrête, `None`) le match Battle Royale servi : même
+    /// anneau que chez l'hôte et chez chaque client, puisque tiré de la
+    /// même graine. Sans terrain, pas de match.
+    pub fn set_br_match(&mut self, setup: Option<BrSetup>) {
+        for s in self.slots.values_mut() {
+            s.drop = None;
+            s.driving = None;
+            s.br_out = false;
+        }
+        self.br = match (setup, self.terrain.clone()) {
+            (Some(setup), Some(land)) => {
+                let mut info = setup.info;
+                info.started_ms = self.elapsed_ms();
+                let ring = br_ring_for(&info, &land);
+                info!(
+                    "net/server: match BR — centre ({:.0}, {:.0}), rayon {:.0}, graine {:#x}, {} caisses, {} véhicules",
+                    info.center[0],
+                    info.center[1],
+                    info.radius,
+                    info.seed,
+                    setup.crates.len(),
+                    setup.vehicles.len()
+                );
+                // Tous les joueurs présents repartent à neuf, dans l'avion.
+                let now = Instant::now();
+                for s in self.slots.values_mut().filter(|s| !s.spectator) {
+                    s.health = 100;
+                    s.armor = 0;
+                    s.died_at = None;
+                    s.invul_until = Some(now + Duration::from_secs_f32(SPAWN_INVUL_SEC));
+                    s.ammo = STARTING_AMMO;
+                    board_plane(s, &setup.plane, 0.0);
+                }
+                self.match_winner = None;
+                self.intermission_until = None;
+                Some(BrServer {
+                    info,
+                    ring,
+                    carry: 0.0,
+                    plane: setup.plane,
+                    clock: 0.0,
+                    homes: setup.vehicles.iter().map(|v| v.pos).collect(),
+                    busy: vec![false; setup.vehicles.len()],
+                    crates: setup.crates,
+                    vehicles: setup.vehicles,
+                    peak_alive: 0,
+                })
+            }
+            _ => None,
+        };
+    }
+
+    /// Battle Royale : horloge de l'avion, butin, véhicules occupés et
+    /// dernier survivant.
+    fn tick_br_match(&mut self, dt_sec: f32) {
+        let Some(br) = self.br.as_mut() else { return };
+        br.clock += dt_sec;
+        let clock = br.clock;
+        for b in br.busy.iter_mut() {
+            *b = false;
+        }
+        let mut alive: Vec<u8> = Vec::new();
+        for s in self.slots.values_mut() {
+            s.br_clock = clock;
+            if s.spectator {
+                continue;
+            }
+            if s.health <= 0 {
+                // Pas de réapparition pendant le match.
+                s.br_out = true;
+                s.drop = None;
+                s.driving = None;
+                continue;
+            }
+            alive.push(s.slot_id);
+            match s.driving {
+                Some(i) if i < br.busy.len() && !br.busy[i] => br.busy[i] = true,
+                Some(_) => s.driving = None,
+                None => {}
+            }
+            // Butin : la caisse s'ouvre à l'approche, les objets se
+            // ramassent en marchant dessus. Pas en l'air ni au volant.
+            if s.drop.is_some() || s.driving.is_some() {
+                continue;
+            }
+            let at = s.player.origin;
+            let now = Instant::now();
+            for c in br.crates.iter_mut() {
+                if (c.pos - at).truncate().length() > BR_CRATE_OPEN_RADIUS + 100.0 {
+                    continue;
+                }
+                if !c.opened && (c.pos - at).length() < BR_CRATE_OPEN_RADIUS {
+                    c.opened = true;
+                    info!("net/server: caisse ouverte par le slot {}", s.slot_id);
+                    self.pending_events.push(ServerEvent::Sound { id: sound_id::PICKUP_POWERUP, pos: c.pos.to_array() });
+                    continue;
+                }
+                if !c.opened {
+                    continue;
+                }
+                for (k, (pos, grant)) in c.items.iter().enumerate() {
+                    let d = *pos - at;
+                    if c.taken[k] || d.truncate().length() > BR_LOOT_RADIUS || d.z.abs() > BR_LOOT_VERT_REACH {
+                        continue;
+                    }
+                    c.taken[k] = true;
+                    info!("net/server: slot {} ramasse {:?}", s.slot_id, grant);
+                    let sid = match *grant {
+                        BrGrant::Ammo { slot, amount } => {
+                            let w = (slot as usize).min(MAX_AMMO.len() - 1);
+                            s.ammo[w] = (s.ammo[w] + amount).min(MAX_AMMO[w]);
+                            sound_id::PICKUP_AMMO
+                        }
+                        BrGrant::Health { amount, cap } => {
+                            s.health = (s.health + amount).min(cap.max(s.health));
+                            sound_id::PICKUP_HEALTH
+                        }
+                        BrGrant::Armor(amount) => {
+                            s.armor = (s.armor + amount).min(200);
+                            sound_id::PICKUP_ARMOR
+                        }
+                        BrGrant::Flight => {
+                            ServerPickupKind::PowerupFlight.apply(s, now);
+                            sound_id::PICKUP_POWERUP
+                        }
+                    };
+                    self.pending_events.push(ServerEvent::Sound { id: sid, pos: pos.to_array() });
+                }
+            }
+        }
+        // Dernier debout : il faut avoir été au moins deux.
+        br.peak_alive = br.peak_alive.max(alive.len());
+        if br.peak_alive >= 2 && alive.len() <= 1 && self.match_winner.is_none() {
+            let winner = alive.first().copied().unwrap_or(MATCH_DRAW);
+            self.end_match(winner);
+        }
+    }
+
+    /// États « objet » du butin pour les snapshots : caisses ouvertes et
+    /// objets déjà ramassés (les clients déduisent le reste de la graine).
+    fn br_loot_states(&self) -> Vec<q3_net::PickupState> {
+        let Some(br) = self.br.as_ref() else { return Vec::new() };
+        let mut out = Vec::new();
+        for (i, c) in br.crates.iter().enumerate().filter(|(_, c)| c.opened) {
+            out.push(q3_net::PickupState { id: q3_net::CRATE_ID_BASE + i as u16, available: 0 });
+            for (k, _) in c.taken.iter().enumerate().filter(|(_, t)| **t) {
+                let id = q3_net::LOOT_ID_BASE + i as u16 * q3_net::LOOT_PER_CRATE + k as u16;
+                out.push(q3_net::PickupState { id, available: 0 });
+            }
+        }
+        out
+    }
+
+    /// Véhicules à diffuser : ceux qui ont quitté leur place de départ.
+    fn br_vehicle_states(&self) -> Vec<EntityState> {
+        let Some(br) = self.br.as_ref() else { return Vec::new() };
+        br.vehicles
+            .iter()
+            .enumerate()
+            .filter(|(i, v)| br.busy[*i] || (v.pos - br.homes[*i]).length() > 1.0)
+            .map(|(i, v)| EntityState {
+                id: q3_net::VEHICLE_ID_BASE + i as u32,
+                kind: EntityKindWire::Vehicle,
+                owner: 255,
+                origin: v.pos.to_array(),
+                velocity: [v.yaw, v.speed, 0.0],
+            })
+            .collect()
+    }
+
+    /// Avance l'anneau et applique les dégâts hors zone (par points
+    /// entiers ; le reliquat fractionnaire est reporté au tick suivant).
+    fn tick_br_ring(&mut self, dt_sec: f32) {
+        let Some(br) = self.br.as_mut() else { return };
+        br.ring.tick(dt_sec, &[]);
+        let (c, r) = (br.ring.current_center(), br.ring.current_radius());
+        br.carry += br.ring.dps_outside() * dt_sec;
+        let whole = br.carry.floor();
+        if whole < 1.0 {
+            return;
+        }
+        br.carry -= whole;
+        let outside: Vec<u8> = self
+            .slots
+            .values()
+            // (Dans l'avion ou en chute, la tempête n'atteint pas encore.)
+            .filter(|s| s.health > 0 && !s.spectator && s.drop.is_none())
+            .filter(|s| (s.player.origin - c).truncate().length() > r)
+            .map(|s| s.slot_id)
+            .collect();
+        for id in outside {
+            self.deal_damage(id, id, whole as i32);
         }
     }
 
@@ -2684,7 +3090,7 @@ impl ServerState {
         weapon: u8,
         range: f32,
         trail: HitscanTrail,
-        collision: &CollisionWorld,
+        ground: Ground<'_>,
         // **Lag compensation** : `target_server_time_ms` est le `server_time`
         // que le client voyait quand il a appuyé sur la gâchette. On rewind
         // les positions des cibles à cet horodatage avant de raycaster, ce
@@ -2694,13 +3100,8 @@ impl ServerState {
         // car ils sont locaux au serveur (pas de latence à compenser).
         target_server_time_ms: u32,
     ) {
-        let end = origin + dir * range;
-        let bsp = collision.trace_ray(origin, end, Contents::MASK_PLAYERSOLID);
-        let (bsp_dist, world_endpoint) = if bsp.fraction < 1.0 {
-            (bsp.fraction * range, bsp.end_pos)
-        } else {
-            (range, end)
-        };
+        let (bsp_dist, world_endpoint) = ground.trace(origin, dir, range);
+        tracing::trace!("net: hitscan slot {owner_slot_id} depuis {origin:?} vers {dir:?}, décor à {bsp_dist:.0}");
 
         // `current` est le `server_time` du tick courant — sert de point
         // de comparaison pour la fenêtre de rewind. Calculé une fois ici
@@ -2797,6 +3198,7 @@ impl ServerState {
             if bs {
                 dmg = (dmg as f32 * BATTLE_SUIT_DAMAGE_MULT) as i32;
             }
+            debug!("net: tir du slot {owner_slot_id} sur le slot {victim_slot_id}, {dmg} dégâts");
             self.deal_damage_with_weapon(victim_slot_id, owner_slot_id, dmg, weapon);
         }
     }
@@ -2836,15 +3238,19 @@ fn apply_client_packet(
     // borrow `slot` — sinon double-borrow `state.projectiles`/state.slots.
     let mut to_spawn: Vec<ServerProjectile> = Vec::new();
     let mut hitscans: Vec<HitscanRequest> = Vec::new();
+    let terrain = state.terrain.clone();
     {
         let Some(slot) = state.slots.get_mut(&addr) else {
             return;
         };
         slot.last_server_time_ack = pkt.server_time_ack;
-        let Some(world) = world else {
-            return;
+        // Sol de la partie : arène BSP, ou relief de la carte terrain
+        // (même pipeline de déplacement et de tirs dans les deux cas).
+        let ground = match (world, terrain.as_deref()) {
+            (Some(w), _) => Ground::Bsp(&w.collision),
+            (None, Some(t)) => Ground::Terrain(t),
+            (None, None) => return,
         };
-        let collision = &world.collision;
         let params = PhysicsParams::default();
         for cmd in pkt.cmds {
             if cmd.cmd_number <= slot.last_cmd_applied {
@@ -3098,7 +3504,7 @@ fn apply_client_packet(
                     }
                 }
             }
-            apply_one_usercmd(slot, cmd, collision, params);
+            apply_one_usercmd(slot, cmd, ground, params, state.br.as_mut());
             slot.last_cmd_applied = cmd.cmd_number;
             slot.weapon = cmd.weapon;
         }
@@ -3115,7 +3521,12 @@ fn apply_client_packet(
     // Application des hitscans — ils utilisent le world borrow qui est
     // toujours valide ici (on a sorti du scope `slot`, mais `world` est
     // un &World transmis par paramètre).
-    if let Some(w) = world {
+    let ground = match (world, terrain.as_deref()) {
+        (Some(w), _) => Some(Ground::Bsp(&w.collision)),
+        (None, Some(t)) => Some(Ground::Terrain(t)),
+        (None, None) => None,
+    };
+    if let Some(ground) = ground {
         for hs in hitscans {
             state.fire_hitscan(
                 hs.origin,
@@ -3125,7 +3536,7 @@ fn apply_client_packet(
                 hs.weapon,
                 hs.range,
                 hs.trail,
-                &w.collision,
+                ground,
                 hs.target_server_time_ms,
             );
         }
@@ -3196,8 +3607,9 @@ const MAX_TELEPORT_SPEED: f32 = 2400.0;
 fn apply_one_usercmd(
     slot: &mut ServerSlot,
     cmd: UserCmd,
-    collision: &CollisionWorld,
+    ground: Ground<'_>,
     params: PhysicsParams,
+    br: Option<&mut BrServer>,
 ) {
     // **Mise à jour angles** avec cap de vitesse angulaire (anti-aimbot
     // soft).  Un client honnête fait au pire ~720°/s en flick souris ;
@@ -3247,7 +3659,9 @@ fn apply_one_usercmd(
     // physique était figé.  Maintenant `max_step` reflète le vrai
     // dt physique effectif.
     let max_step = MAX_ANGULAR_RATE_DEG_PER_SEC * dt.max(0.001);
-    let dyaw = q3_math::angle_subtract(new_angles.yaw, slot.player.view_angles.yaw);
+    // (`angle_subtract(a, b)` rend `b - a` : l'écart va de l'angle
+    // courant vers l'angle demandé.)
+    let dyaw = q3_math::angle_subtract(slot.player.view_angles.yaw, new_angles.yaw);
     let dpitch = new_angles.pitch - slot.player.view_angles.pitch;
     let clamped_yaw = q3_math::normalize_180(
         slot.player.view_angles.yaw + dyaw.clamp(-max_step, max_step),
@@ -3260,6 +3674,79 @@ fn apply_one_usercmd(
         yaw: clamped_yaw,
         roll: new_angles.roll,
     };
+
+    // **Battle Royale** : largage et véhicules remplacent la marche.
+    if let (Ground::Terrain(terrain), Some(br)) = (ground, br) {
+        let (forward, side) = (UserCmd::dequantize_axis(cmd.forward), UserCmd::dequantize_axis(cmd.side));
+        let jump = cmd.buttons & buttons::JUMP != 0;
+        let use_now = cmd.buttons & buttons::USE != 0;
+        let use_pressed = use_now && !slot.use_held;
+        slot.use_held = use_now;
+        if let Some(sky) = slot.drop.as_mut() {
+            if sky.aboard_clock().is_some() {
+                sky.ride(slot.br_clock);
+            }
+            let o = slot.player.origin;
+            let floor = terrain.height_at(o.x, o.y).max(terrain.meta.water_level - 30.0) + 24.0;
+            let controls = crate::skydive::Controls {
+                forward,
+                side,
+                jump,
+                look: slot.player.view_angles.to_vectors().forward,
+            };
+            sky.step(controls, &mut slot.player.origin, &mut slot.player.velocity, floor, dt);
+            slot.player.on_ground = false;
+            if sky.landed() {
+                info!(
+                    "net/server: slot {} a atterri en ({:.0}, {:.0})",
+                    slot.slot_id, slot.player.origin.x, slot.player.origin.y
+                );
+                slot.drop = None;
+                slot.player.velocity = Vec3::ZERO;
+                slot.player.on_ground = true;
+            }
+            return;
+        }
+        if let Some(i) = slot.driving.filter(|&i| i < br.vehicles.len()) {
+            let v = &mut br.vehicles[i];
+            if use_pressed || v.wrecked() {
+                // Descente : à gauche du véhicule, à l'arrêt.
+                v.speed = 0.0;
+                let h = v.heading();
+                slot.player.origin = v.pos + Vec3::new(-h.y, h.x, 0.0) * 75.0 + Vec3::Z * 40.0;
+                slot.player.velocity = Vec3::ZERO;
+                slot.driving = None;
+                br.busy[i] = false;
+                info!("net/server: slot {} descend du véhicule {i} en ({:.0}, {:.0})", slot.slot_id, v.pos.x, v.pos.y);
+                return;
+            }
+            let drive = crate::vehicle::Drive {
+                throttle: forward,
+                steer: side,
+                brake: jump,
+                road: terrain.feature_at(v.pos.x, v.pos.y) > 0.2,
+            };
+            v.step(drive, |x, y| terrain.height_at(x, y), terrain.meta.water_level, dt);
+            slot.player.origin = v.pos + Vec3::Z * 40.0;
+            slot.player.velocity = v.heading() * v.speed;
+            slot.player.on_ground = true;
+            return;
+        }
+        if use_pressed {
+            let at = slot.player.origin;
+            let near = (0..br.vehicles.len())
+                .filter(|&i| !br.busy[i] && !br.vehicles[i].wrecked())
+                .map(|i| (i, (br.vehicles[i].pos - at).length()))
+                .filter(|&(_, d)| d < crate::vehicle::BOARD_REACH)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((i, _)) = near {
+                br.busy[i] = true;
+                slot.driving = Some(i);
+                info!("net/server: slot {} monte dans le véhicule {i}", slot.slot_id);
+                return;
+            }
+        }
+    }
 
     let move_cmd = MoveCmd {
         forward: UserCmd::dequantize_axis(cmd.forward),
@@ -3278,7 +3765,10 @@ fn apply_one_usercmd(
         delta_time: dt,
     };
     let prev_origin = slot.player.origin;
-    slot.player.tick_collide(move_cmd, params, collision);
+    match ground {
+        Ground::Bsp(collision) => slot.player.tick_collide(move_cmd, params, collision),
+        Ground::Terrain(terrain) => slot.player.tick_terrain(move_cmd, params, terrain),
+    }
     // **Anti-cheat teleport detection** — si le pmove a déplacé le
     // joueur de plus que `MAX_TELEPORT_SPEED * dt`, on suspecte un
     // input forgé (UserCmd avec axes anormalement gros) ou un bug
@@ -3678,6 +4168,7 @@ mod tests {
             normal: Vec3::Z,
             owner: killer_id,
             kind: EntityKindWire::Rocket,
+            direct: None,
         });
 
         // Cible proche : direct hit + splash → loin au-dessus de 100 hp →
@@ -3695,6 +4186,358 @@ mod tests {
 
     /// `deal_damage` est le helper unique : doit décrémenter health,
     /// incrémenter deaths sur kill, +1 frag tueur sinon -1 si suicide.
+    /// Petit terrain d'essai (l'île, huit fois moins échantillonnée).
+    fn br_test_terrain() -> std::sync::Arc<q3_terrain::Terrain> {
+        let mut meta = q3_terrain::TerrainMeta::reunion_default();
+        meta.width /= 8;
+        meta.height /= 8;
+        meta.units_per_sample *= 8.0;
+        std::sync::Arc::new(q3_terrain::synth::synthesize(meta))
+    }
+
+    /// Serveur avec un match Battle Royale lancé et `n` joueurs à bord.
+    fn br_test_server(n: u16, crates: Vec<BrCrate>, vehicles: Vec<crate::vehicle::Vehicle>) -> (ServerState, Vec<SocketAddr>) {
+        use crate::net::NetIo;
+        let io = NetIo::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut state = ServerState::new(io.local_addr(), 8, io);
+        let land = br_test_terrain();
+        let c = land.center();
+        state.terrain = Some(land);
+        let mut addrs = Vec::new();
+        for k in 0..n {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 2000 + k).parse().unwrap();
+            let id = state.alloc_slot_id().unwrap();
+            state.slots.insert(addr, ServerSlot::new(addr, id, "P".into(), Vec3::ZERO, Angles::ZERO));
+            addrs.push(addr);
+        }
+        let info = q3_net::BrMatchInfo { center: [c.x, c.y], radius: 20_000.0, seed: 7, started_ms: 0, bots: 0, island: false };
+        let plane = crate::skydive::Skydive::over_zone(c, info.radius, 0.3, 12_000.0);
+        state.set_br_match(Some(BrSetup { info, plane, crates, vehicles }));
+        (state, addrs)
+    }
+
+    fn br_cmd(n: u32, forward: f32, buttons: u16) -> UserCmd {
+        UserCmd {
+            cmd_number: n,
+            forward: UserCmd::quantize_axis(forward),
+            side: 0,
+            up: 0,
+            buttons,
+            view_pitch: UserCmd::quantize_angle(60.0),
+            view_yaw: 0,
+            view_roll: 0,
+            delta_ms: 8,
+            weapon: 2,
+        }
+    }
+
+    /// Île servie sans match : tireur et cible face à face sur un sol à
+    /// peu près plat, distants de 400 u. Renvoie aussi l'œil du tireur.
+    fn island_duel() -> (ServerState, [SocketAddr; 2], Vec3) {
+        let (mut state, addrs) = br_test_server(2, Vec::new(), Vec::new());
+        state.set_br_match(None);
+        let land = state.terrain.clone().unwrap();
+        let c = land.center();
+        let spot = (0..400)
+            .map(|k| Vec3::new(c.x + (k % 20) as f32 * 900.0 - 9_000.0, c.y + (k / 20) as f32 * 900.0 + 60_000.0, 0.0))
+            .find(|p| {
+                br_walkable(&land, p.x, p.y)
+                    && (0..=10).all(|k| land.normal_at(p.x + k as f32 * 40.0, p.y).z > 0.97)
+            })
+            .expect("terrain plat");
+        for (k, a) in addrs.iter().enumerate() {
+            let s = state.slots.get_mut(a).unwrap();
+            let x = spot.x + k as f32 * 400.0;
+            s.player.origin = Vec3::new(x, spot.y, land.height_at(x, spot.y) + 40.0);
+            s.invul_until = None;
+        }
+        let eye = state.slots[&addrs[0]].player.origin + Vec3::Z * 24.0;
+        (state, [addrs[0], addrs[1]], eye)
+    }
+
+    fn launch(state: &mut ServerState, kind: EntityKindWire, from: Vec3, velocity: Vec3, gravity: f32) {
+        state.projectiles.push(ServerProjectile {
+            id: 1,
+            kind,
+            owner: 0,
+            origin: from,
+            velocity,
+            gravity,
+            expire_at: Instant::now() + Duration::from_secs(60),
+        });
+    }
+
+    /// Sur l'île, chaque type de projectile touche le joueur visé, quel
+    /// que soit le pas de simulation (le plasma a un souffle plus petit
+    /// que le rayon d'un joueur : un point d'impact imprécis le rendait
+    /// inoffensif).
+    #[test]
+    fn island_projectiles_hit_players() {
+        for (kind, speed) in [
+            (EntityKindWire::Rocket, ROCKET_SPEED),
+            (EntityKindWire::Plasma, PLASMA_SPEED),
+            (EntityKindWire::Grenade, GRENADE_SPEED),
+            (EntityKindWire::Bfg, BFG_SPEED),
+        ] {
+            for dt in [0.001, 0.004, 0.0081, 0.016, 0.05] {
+                // Départs décalés (alignement du pas sur la cible) et tirs
+                // plein centre ou rasants.
+                for (back, side) in [(0.0, 0.0), (1.3, 0.0), (2.9, 21.0), (5.1, 0.0), (6.7, 23.0)] {
+                    let (mut state, [_, target], _) = island_duel();
+                    let centre = state.slots[&target].player.origin + Vec3::Z * 24.0;
+                    let from = centre + Vec3::new(-150.0 - back, side, 0.0);
+                    launch(&mut state, kind, from, Vec3::X * speed, 0.0);
+                    for _ in 0..(0.4 / dt) as u32 {
+                        state.tick(dt, None);
+                    }
+                    let hp = state.slots[&target].health;
+                    assert!(hp < 100, "{kind:?} sans effet : pas {dt}, recul {back}, écart {side}");
+                    assert!(state.projectiles.is_empty(), "{kind:?} doit disparaître à l'impact");
+                }
+            }
+        }
+    }
+
+    /// Sur l'île, une roquette tirée au sol explose au contact du relief
+    /// et son souffle blesse un joueur voisin, sans tir direct.
+    #[test]
+    fn island_rocket_explodes_on_the_ground_with_splash() {
+        let (mut state, [shooter, target], _) = island_duel();
+        let land = state.terrain.clone().unwrap();
+        let beside = state.slots[&target].player.origin + Vec3::new(0.0, 60.0, 300.0);
+        launch(&mut state, EntityKindWire::Rocket, beside, Vec3::NEG_Z * ROCKET_SPEED, 0.0);
+        let mut last = beside;
+        for _ in 0..100 {
+            if let Some(p) = state.projectiles.first() {
+                last = p.origin;
+            }
+            state.tick(0.008, None);
+        }
+        assert!(state.projectiles.is_empty(), "la roquette doit exploser au sol");
+        let above = last.z - land.height_at(last.x, last.y);
+        assert!((0.0..20.0).contains(&above), "explosion loin du sol : {above}");
+        let hp = state.slots[&target].health;
+        assert!((1..100).contains(&hp), "souffle partiel attendu, santé {hp}");
+        assert_eq!(state.slots[&shooter].health, 100, "le tireur est hors du souffle");
+    }
+
+    /// Un relief entre le tireur et la cible arrête la roquette.
+    #[test]
+    fn island_rocket_is_stopped_by_the_ground() {
+        let (mut state, [_, target], eye) = island_duel();
+        let land = state.terrain.clone().unwrap();
+        let t = state.slots[&target].player.origin;
+        // La cible est enterrée 300 u sous la surface : aucun tir ne l'atteint.
+        state.slots.get_mut(&target).unwrap().player.origin.z = land.height_at(t.x, t.y) - 300.0;
+        let centre = state.slots[&target].player.origin + Vec3::Z * 24.0;
+        launch(&mut state, EntityKindWire::Rocket, eye, (centre - eye).normalize() * ROCKET_SPEED, 0.0);
+        for _ in 0..125 {
+            state.tick(0.008, None);
+        }
+        assert!(state.projectiles.is_empty());
+        assert_eq!(state.slots[&target].health, 100);
+    }
+
+    /// Largage : le joueur part dans l'avion, saute, et finit au sol.
+    #[test]
+    fn br_player_rides_the_plane_jumps_and_lands() {
+        let (mut state, addrs) = br_test_server(1, Vec::new(), Vec::new());
+        let land = state.terrain.clone().unwrap();
+        let addr = addrs[0];
+        assert!(state.slots[&addr].drop.is_some());
+        assert!(state.slots[&addr].to_player_state().flags & player_flags::DROP != 0);
+        let start_z = state.slots[&addr].player.origin.z;
+        assert!(start_z > 8_000.0, "départ en altitude : {start_z}");
+        let params = PhysicsParams::default();
+        let mut landed_at = None;
+        for n in 1..40_000u32 {
+            // Deux secondes à bord, un appui pour sauter, puis freinage
+            // (saut tenu) à l'approche du sol.
+            let low = {
+                let o = state.slots[&addr].player.origin;
+                o.z - land.height_at(o.x, o.y) < 1_500.0
+            };
+            let jump = (250..260).contains(&n) || low;
+            let cmd = br_cmd(n, 1.0, if jump { buttons::JUMP } else { 0 });
+            state.tick_br_match(0.008);
+            let slot = state.slots.get_mut(&addr).unwrap();
+            slot.cmd_budget_ms = 1000.0;
+            apply_one_usercmd(slot, cmd, Ground::Terrain(&land), params, state.br.as_mut());
+            if state.slots[&addr].drop.is_none() {
+                landed_at = Some(n);
+                break;
+            }
+        }
+        let n = landed_at.expect("le joueur doit finir par atterrir");
+        assert!(n > 260, "atterri trop tôt : {n}");
+        let s = &state.slots[&addr];
+        let above = s.player.origin.z - land.height_at(s.player.origin.x, s.player.origin.y).max(land.meta.water_level - 30.0);
+        assert!((0.0..80.0).contains(&above), "posé au sol : {above}");
+        assert!(s.to_player_state().flags & player_flags::DROP == 0);
+    }
+
+    /// Butin : la caisse s'ouvre à l'approche, l'objet se ramasse une
+    /// fois, et les deux états partent vers les clients.
+    #[test]
+    fn br_crate_opens_and_its_loot_is_taken_once() {
+        let at = Vec3::new(500.0, 500.0, 100.0);
+        let item = at + Vec3::new(95.0, 0.0, 30.0);
+        let crates = vec![
+            BrCrate { pos: at, items: vec![(item, BrGrant::Armor(50)), (at + Vec3::new(-95.0, 0.0, 30.0), BrGrant::Ammo { slot: 5, amount: 10 })], opened: false, taken: vec![false; 2] },
+            BrCrate { pos: at + Vec3::X * 5_000.0, items: Vec::new(), opened: false, taken: Vec::new() },
+        ];
+        let (mut state, addrs) = br_test_server(2, crates, Vec::new());
+        for a in &addrs {
+            let s = state.slots.get_mut(a).unwrap();
+            s.drop = None;
+            s.player.origin = at + Vec3::new(0.0, 60.0, 30.0);
+        }
+        state.tick_br_match(0.05);
+        assert!(state.br_loot_states().iter().any(|p| p.id == q3_net::CRATE_ID_BASE));
+        assert_eq!(state.br_loot_states().len(), 1, "caisse ouverte, rien de pris");
+        // Le premier joueur marche sur l'armure.
+        state.slots.get_mut(&addrs[0]).unwrap().player.origin = item;
+        state.tick_br_match(0.05);
+        state.slots.get_mut(&addrs[1]).unwrap().player.origin = item;
+        state.tick_br_match(0.05);
+        assert_eq!(state.slots[&addrs[0]].armor, 50);
+        assert_eq!(state.slots[&addrs[1]].armor, 0, "un objet ne se ramasse qu'une fois");
+        let ids: Vec<u16> = state.br_loot_states().iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![q3_net::CRATE_ID_BASE, q3_net::LOOT_ID_BASE]);
+    }
+
+    /// Véhicule : la touche d'action fait monter, les gaz le déplacent
+    /// (et le joueur avec), un second appui fait descendre.
+    #[test]
+    fn br_player_boards_drives_and_leaves_a_buggy() {
+        let land = br_test_terrain();
+        let c = land.center();
+        // Un point de terre ferme à peu près plat près de la côte nord.
+        let spot = (0..400)
+            .map(|k| Vec3::new(c.x + (k % 20) as f32 * 900.0 - 9_000.0, c.y + (k / 20) as f32 * 900.0 + 60_000.0, 0.0))
+            .find(|p| br_walkable(&land, p.x, p.y) && land.normal_at(p.x, p.y).z > 0.97)
+            .expect("terrain plat");
+        let ground = Vec3::new(spot.x, spot.y, land.height_at(spot.x, spot.y));
+        let (mut state, addrs) = br_test_server(1, Vec::new(), vec![crate::vehicle::Vehicle::new(ground, 0.0)]);
+        let addr = addrs[0];
+        {
+            let s = state.slots.get_mut(&addr).unwrap();
+            s.drop = None;
+            s.player.origin = ground + Vec3::new(0.0, 80.0, 40.0);
+        }
+        assert!(state.br_vehicle_states().is_empty(), "véhicule à sa place : rien à envoyer");
+        let params = PhysicsParams::default();
+        let step = |state: &mut ServerState, n: u32, forward: f32, b: u16| {
+            state.tick_br_match(0.008);
+            let slot = state.slots.get_mut(&addr).unwrap();
+            slot.cmd_budget_ms = 1000.0;
+            apply_one_usercmd(slot, br_cmd(n, forward, b), Ground::Terrain(&land), params, state.br.as_mut());
+        };
+        step(&mut state, 1, 0.0, buttons::USE);
+        assert_eq!(state.slots[&addr].driving, Some(0));
+        for n in 2..400 {
+            step(&mut state, n, 1.0, 0);
+        }
+        let moved = (state.br.as_ref().unwrap().vehicles[0].pos - ground).truncate().length();
+        assert!(moved > 300.0, "le buggy a roulé de {moved}");
+        let s = &state.slots[&addr];
+        assert!(s.to_player_state().flags & player_flags::DRIVING != 0);
+        assert!((s.player.origin - state.br.as_ref().unwrap().vehicles[0].pos).length() < 60.0);
+        let sent = state.br_vehicle_states();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].id, q3_net::VEHICLE_ID_BASE);
+        // Relâche puis rappuie : descente.
+        step(&mut state, 400, 0.0, 0);
+        step(&mut state, 401, 0.0, buttons::USE);
+        assert_eq!(state.slots[&addr].driving, None);
+        assert!(state.slots[&addr].to_player_state().flags & player_flags::DRIVING == 0);
+    }
+
+    /// Dernier debout : le match se termine quand il ne reste qu'un
+    /// joueur, et les éliminés ne réapparaissent pas.
+    #[test]
+    fn br_last_player_standing_wins_and_the_dead_stay_out() {
+        let (mut state, addrs) = br_test_server(3, Vec::new(), Vec::new());
+        state.tick_br_match(0.05);
+        assert!(state.match_winner.is_none());
+        for a in &addrs[1..] {
+            let s = state.slots.get_mut(a).unwrap();
+            s.health = 0;
+            s.died_at = Some(Instant::now() - Duration::from_secs(60));
+        }
+        state.tick_br_match(0.05);
+        let winner = state.slots[&addrs[0]].slot_id;
+        assert_eq!(state.match_winner, Some(winner));
+        assert!(state.pending_events.iter().any(|e| matches!(e, ServerEvent::MatchEnded { winner: w } if *w == winner)));
+        state.tick_respawns(None);
+        assert!(state.slots[&addrs[1]].health <= 0, "pas de réapparition pendant le match");
+        // Un joueur seul ne gagne pas un match qu'il n'a disputé avec personne.
+        let (mut solo, _) = br_test_server(1, Vec::new(), Vec::new());
+        solo.tick_br_match(0.05);
+        assert!(solo.match_winner.is_none());
+    }
+
+    /// Battle Royale : la tempête ne blesse que le joueur hors de l'anneau.
+    #[test]
+    fn br_storm_hurts_only_players_outside_the_ring() {
+        use crate::net::NetIo;
+        let io = NetIo::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut state = ServerState::new(io.local_addr(), 4, io);
+        let mut ids = Vec::new();
+        for (port, x) in [(1001, 0.0_f32), (1002, 50_000.0)] {
+            let id = state.alloc_slot_id().unwrap();
+            let mut slot = ServerSlot::new(
+                format!("127.0.0.1:{port}").parse().unwrap(),
+                id,
+                "P".into(),
+                Vec3::new(x, 0.0, 0.0),
+                Angles::ZERO,
+            );
+            slot.health = 100;
+            slot.invul_until = None;
+            state.slots.insert(slot.addr, slot);
+            ids.push(id);
+        }
+        let info = q3_net::BrMatchInfo {
+            center: [0.0, 0.0],
+            radius: 10_000.0,
+            seed: 99,
+            started_ms: 0,
+            bots: 0,
+            island: false,
+        };
+        let ring = q3_terrain::br::RingShrink::in_zone(
+            q3_terrain::br::zone_br_phases(info.radius),
+            Vec3::ZERO,
+            info.seed,
+            |_, _| true,
+        );
+        state.br = Some(BrServer {
+            info,
+            ring,
+            carry: 0.0,
+            plane: crate::skydive::Skydive::over_zone(Vec3::ZERO, info.radius, 0.0, 9000.0),
+            clock: 0.0,
+            crates: Vec::new(),
+            vehicles: Vec::new(),
+            homes: Vec::new(),
+            busy: Vec::new(),
+            peak_alive: 0,
+        });
+        for _ in 0..300 {
+            state.tick_br_ring(0.1);
+        }
+        let health = |state: &ServerState, id: u8| state.slots.values().find(|s| s.slot_id == id).unwrap().health;
+        assert_eq!(health(&state, ids[0]), 100, "le joueur dans la zone ne doit rien perdre");
+        // 30 s de phase 1 à 1 point par seconde.
+        let hurt = health(&state, ids[1]);
+        assert!((68..=72).contains(&hurt), "hors zone : {hurt}");
+        // Sans match, plus de dégâts.
+        state.br = None;
+        state.tick_br_ring(10.0);
+        assert_eq!(health(&state, ids[1]), hurt);
+    }
+
     #[test]
     fn deal_damage_kill_credits_killer() {
         use crate::net::NetIo;
@@ -4514,6 +5357,7 @@ mod tests {
             normal: Vec3::Z,
             owner: killer_id,
             kind: EntityKindWire::Rocket,
+            direct: None,
         });
 
         let after = state.slots.values().find(|s| s.slot_id == victim_id).unwrap();
@@ -4558,6 +5402,7 @@ mod tests {
             normal: Vec3::Z,
             owner: killer_id,
             kind: EntityKindWire::Rocket,
+            direct: None,
         });
 
         let after = state.slots.values().find(|s| s.slot_id == victim_id).unwrap();
@@ -4670,6 +5515,7 @@ mod tests {
             normal: Vec3::Z,
             owner: killer_id,
             kind: EntityKindWire::Rocket,
+            direct: None,
         });
 
         // Le joueur survit normalement (100 - splash×0.8 ≈ 4hp), velocity
@@ -4710,6 +5556,7 @@ mod tests {
             normal: Vec3::Z,
             owner: id, // self
             kind: EntityKindWire::Rocket,
+            direct: None,
         });
 
         let after = state.slots.values().find(|s| s.slot_id == id).unwrap();
@@ -4958,6 +5805,7 @@ mod tests {
             normal: Vec3::Z,
             owner: slot_id, // self
             kind: EntityKindWire::Rocket,
+            direct: None,
         });
 
         let after = state.slots.get(&addr).unwrap();

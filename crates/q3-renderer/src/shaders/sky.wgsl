@@ -60,13 +60,13 @@ fn vnoise2(p: vec2<f32>) -> f32 {
     let d = hash22(i + vec2<f32>(1.0, 1.0));
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
-fn cloud_fbm(p: vec2<f32>, t: f32) -> f32 {
+fn cloud_fbm(p: vec2<f32>, t: f32, octaves: i32) -> f32 {
     // Drift lent du ciel : les nuages avancent vers l'est.
     let q = p + vec2<f32>(t * 0.015, 0.0);
     var s = 0.0;
     var amp = 0.5;
     var freq = 1.0;
-    for (var i = 0; i < 5; i = i + 1) {
+    for (var i = 0; i < octaves; i = i + 1) {
         s = s + vnoise2(q * freq) * amp;
         amp = amp * 0.55;
         freq = freq * 2.1;
@@ -94,16 +94,18 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let g = 0.76;
     let g2 = g * g;
     let mie_phase = (1.0 - g2) /
-        max(pow(1.0 + g2 - 2.0 * g * dir_dot_sun, 1.5), 0.001) * 0.05;
+        max(pow(1.0 + g2 - 2.0 * g * dir_dot_sun, 1.5), 0.001) * 0.011;
     // Gradient base ciel tropical : du turquoise horizon au bleu profond zénith.
     // Au lever et au coucher l'horizon s'embrase du côté du soleil.
     let toward_sun = pow(max(dir_dot_sun, 0.0), 2.0);
-    let horizon_base = mix(vec3<f32>(0.45, 0.70, 0.90), vec3<f32>(1.0, 0.42, 0.14), dusk * (0.35 + 0.55 * toward_sun));
-    let zenith_base  = vec3<f32>(0.04, 0.14, 0.40);
+    var horizon_base = mix(vec3<f32>(0.34, 0.60, 0.90), vec3<f32>(1.0, 0.40, 0.12), dusk * (0.40 + 0.60 * toward_sun));
+    // À l'opposé du soleil couchant : bande rose au-dessus de l'ombre de la Terre.
+    horizon_base = mix(horizon_base, vec3<f32>(0.62, 0.40, 0.55), dusk * 0.45 * pow(max(-dir_dot_sun, 0.0), 2.0));
+    let zenith_base  = mix(vec3<f32>(0.035, 0.13, 0.42), vec3<f32>(0.045, 0.06, 0.22), dusk);
     let altitude_t = smoothstep(0.0, 0.85, t);
     let sky_base = mix(horizon_base, zenith_base, altitude_t);
     // Rayleigh (bleu) + Mie (chaud près du soleil).
-    let rayleigh_col = vec3<f32>(0.55, 0.75, 1.00) * rayleigh_phase * 0.4;
+    let rayleigh_col = vec3<f32>(0.45, 0.68, 1.00) * rayleigh_phase * 0.14;
     let mie_col = vec3<f32>(1.00, 0.85, 0.55) * mie_phase;
     let day = atmo_day(sz);
     let night_tint = mix(vec3<f32>(0.030, 0.048, 0.105), vec3<f32>(1.0, 1.0, 1.0), day);
@@ -112,17 +114,22 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // **Volumetric haze sur l'horizon** (v0.9.5++) — la ligne sol-ciel
     // est noyée dans une brume tropicale (humidité haute Réunion).
     // Plus dense près de l'horizon (z ≈ 0), s'atténue vers le zénith.
-    let haze_band = pow(1.0 - abs(dir.z), 8.0); // pic à l'équateur
-    let haze_col = atmo_sky(vec3<f32>(0.85, 0.82, 0.72), sz); // brume blanc-or
-    let sky_with_haze = mix(sky_grad, haze_col, haze_band * 0.55);
+    let haze_band = pow(1.0 - abs(dir.z), 10.0); // pic à l'équateur
+    // Même teinte que le brouillard du terrain (cf. `TerrainParams`), pour
+    // que la mer et le relief lointains se fondent dans le ciel sans couture ;
+    // elle rougit du côté du soleil couchant.
+    let haze_day = mix(vec3<f32>(0.56, 0.72, 0.86), vec3<f32>(1.0, 0.46, 0.16), dusk * (0.25 + 0.60 * toward_sun));
+    let haze_col = atmo_sky(haze_day, sz);
+    let sky_with_haze = mix(sky_grad, haze_col, haze_band * 0.70);
 
     // **Sun disk + halo + god rays** — réutilise sun_dir_local défini plus haut.
     let sun_dir = sun_dir_local;
     let sun_dot = max(dot(dir, sun_dir), 0.0);
-    let glow_disk = pow(sun_dot, 512.0) * 2.0;   // disque solaire dur
-    let glow_inner = pow(sun_dot, 64.0) * 0.55;  // halo proche
-    let glow_outer = pow(sun_dot, 8.0) * 0.18;   // halo lointain (god rays)
-    let sun_col = vec3<f32>(1.0, 0.95, 0.78) * smoothstep(-0.08, 0.02, sz);
+    // Disque net (bord assombri), couronne serrée, puis lueur large.
+    let glow_disk = smoothstep(0.99962, 0.99978, sun_dot) * (6.0 + 6.0 * smoothstep(0.99978, 0.99997, sun_dot));
+    let glow_inner = pow(sun_dot, 260.0) * 0.45 + pow(sun_dot, 40.0) * 0.07;
+    let glow_outer = pow(sun_dot, 8.0) * 0.04;
+    let sun_col = mix(vec3<f32>(1.0, 0.36, 0.10), vec3<f32>(1.0, 0.95, 0.78), smoothstep(0.02, 0.30, sz)) * smoothstep(-0.08, 0.02, sz);
     let halo_col = vec3<f32>(1.0, 0.75, 0.40) * atmo_sun_color(sz);
     let sun = sun_col * glow_disk + halo_col * glow_inner
             + halo_col * glow_outer * (1.0 - haze_band * 0.6);
@@ -181,20 +188,41 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // de nuages dans l'horizon ou l'océan.  La projection plane sur
     // dir.xy (puis scale) donne l'effet "perspective" : nuages plus
     // serrés près de l'horizon, plus écartés au zénith.
+    // **Cirrus** : voiles hauts et fins, étirés par le vent d'altitude.
+    if dir.z > 0.06 {
+        let cp = dir.xy / (dir.z + 0.25) * vec2<f32>(1.1, 3.4) + vec2<f32>(camera.time_info.x * 0.004, 7.0);
+        let wisp = vnoise2(cp) * 0.6 + vnoise2(cp * vec2<f32>(2.7, 2.1) + vec2<f32>(3.0, 1.0)) * 0.4;
+        let veil = smoothstep(0.56, 0.82, wisp) * smoothstep(0.06, 0.35, dir.z) * 0.32;
+        let cirrus_col = (atmo_sun_color(sz) * 0.55 + atmo_sky(vec3<f32>(0.55, 0.62, 0.78), sz) * 0.45)
+                       * mix(0.60, 1.0, smoothstep(0.02, 0.40, sz));
+        sky_col = mix(sky_col, cirrus_col, veil);
+    }
     let cloud_alt = 0.15;
     if dir.z > cloud_alt {
         let proj_factor = cloud_alt / max(dir.z, 0.001);
         let cloud_uv = dir.xy * proj_factor * 4.0;
-        let density = cloud_fbm(cloud_uv, camera.time_info.x);
+        let density = cloud_fbm(cloud_uv, camera.time_info.x, 5);
         // Threshold + smooth pour des nuages avec bord nets.
-        let cloud_alpha = smoothstep(0.45, 0.78, density);
-        // Couleur nuage : blanc en plein soleil, gris foncé sous-côté.
-        let cloud_lit = mix(0.6, 1.0, max(dot(dir, sun_dir), 0.0));
-        let cloud_color = atmo_sky(vec3<f32>(0.95, 0.92, 0.88), sz) * cloud_lit;
-        // Atténuation par altitude (cumulus, pas overhead massif).
-        let alt_atten = smoothstep(cloud_alt, 0.55, dir.z);
+        let cloud_alpha = smoothstep(0.45, 0.72, density);
+        let alt_atten = smoothstep(cloud_alt, 0.50, dir.z);
         let final_alpha = cloud_alpha * alt_atten;
-        sky_col = mix(sky_col, cloud_color, final_alpha);
+        if (final_alpha > 0.002) {
+            // **Relief des nuages** : on regarde l'épaisseur de nuage en
+            // allant vers le soleil. Peu de nuage devant = flanc éclairé,
+            // beaucoup = flanc à l'ombre ; le cœur épais a une base grise.
+            let sun_h = sun_dir.xy / max(length(sun_dir.xy), 0.05);
+            let toward = cloud_fbm(cloud_uv + sun_h * 0.22, camera.time_info.x, 3);
+            let lit = exp(-max(toward - 0.40, 0.0) * 5.5);
+            let core = smoothstep(0.62, 0.92, density);
+            let sun_part = atmo_sun_color(sz) * (0.20 + 0.75 * lit) * (1.0 - 0.45 * core);
+            let sky_part = atmo_sky(vec3<f32>(0.46, 0.55, 0.72), sz) * (0.80 - 0.30 * core);
+            // Soleil bas : les nuages s'assombrissent et prennent sa couleur.
+            var cloud_color = (sun_part + sky_part) * mix(0.62, 1.0, smoothstep(0.02, 0.40, sz));
+            // Liseré d'argent : le bord fin du nuage s'illumine près du soleil.
+            let edge = final_alpha * (1.0 - cloud_alpha);
+            cloud_color = cloud_color + atmo_sun_color(sz) * pow(sun_dot, 10.0) * edge * 1.4;
+            sky_col = mix(sky_col, cloud_color, final_alpha);
+        }
     }
 
     // Averse : le ciel se couvre d'un gris uniforme.

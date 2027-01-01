@@ -111,6 +111,31 @@ pub fn zone_br_phases(radius: f32) -> Vec<RingPhase> {
         .collect()
 }
 
+/// Phases d'un match joué sur l'île entière (rayon `radius`) : deux
+/// minutes pour atterrir et s'équiper, puis cinq resserrements — un
+/// quart d'heure de match. Le premier front avance à peu près au pas de
+/// course : sans véhicule, il faut partir tôt.
+pub fn island_br_phases(radius: f32) -> Vec<RingPhase> {
+    let steps: [(f32, f32, f32, f32); 6] = [
+        (120.0, 1.0, 1.0, 1.0),
+        (240.0, 1.0, 0.55, 2.0),
+        (200.0, 0.55, 0.30, 4.0),
+        (160.0, 0.30, 0.14, 8.0),
+        (120.0, 0.14, 0.05, 14.0),
+        (90.0, 0.05, 0.006, 25.0),
+    ];
+    steps
+        .iter()
+        .map(|&(duration, from, to, dps_outside)| RingPhase {
+            duration,
+            start_radius: radius * from,
+            end_radius: radius * to,
+            dps_outside,
+            min_poi_tier: 1,
+        })
+        .collect()
+}
+
 /// État courant du ring.  Tient une horloge interne, et expose la
 /// position/rayon courants à interpoler côté renderer.
 pub struct RingShrink {
@@ -210,6 +235,20 @@ impl RingShrink {
             return true;
         }
         false
+    }
+
+    /// Prochaine zone sûre : centre et rayon du cercle vers lequel
+    /// l'anneau se referme (ou va se refermer, pendant une phase
+    /// d'attente). `None` une fois le dernier resserrement terminé.
+    pub fn next_circle(&self) -> Option<(Vec3, f32)> {
+        let i = (self.current..self.phases.len())
+            .find(|&i| self.phases[i].end_radius < self.phases[i].start_radius)?;
+        let center = if i == self.current {
+            self.next_center
+        } else {
+            self.planned.get(i).copied().unwrap_or(self.next_center)
+        };
+        Some((center, self.phases[i].end_radius))
     }
 
     /// Position interpolée du ring courant — lerp entre l'ancien
@@ -325,6 +364,38 @@ fn pick_next_center(pois: &[Poi], min_tier: u8, current: Vec3) -> Vec3 {
     let idx = (key as usize) % candidates.len();
     let chosen = candidates[idx];
     Vec3::new(chosen.x, chosen.y, 0.0)
+}
+
+#[cfg(test)]
+mod next_zone_tests {
+    use super::*;
+
+    #[test]
+    fn next_zone_is_known_during_the_hold_and_stays_inside_the_ring() {
+        let mut ring = RingShrink::in_zone(island_br_phases(100_000.0), Vec3::ZERO, 7, |_, _| true);
+        // Phase d'attente : on connaît déjà la cible du premier resserrement.
+        let (c, r) = ring.next_circle().unwrap();
+        assert_eq!(r, 55_000.0);
+        assert!(c.length() + r <= 100_000.0 + 1.0, "zone hors de l'anneau : {c:?}");
+        // Pendant le resserrement, la cible ne bouge pas.
+        ring.tick(121.0, &[]);
+        ring.tick(50.0, &[]);
+        assert_eq!(ring.next_circle().unwrap(), (c, r));
+        // Chaque zone suivante est contenue dans la précédente.
+        let mut last = (c, r);
+        for _ in 0..4 {
+            ring.tick(1000.0, &[]);
+            if let Some((c2, r2)) = ring.next_circle() {
+                if r2 < last.1 {
+                    assert!((c2 - last.0).length() + r2 <= last.1 + 1.0);
+                    last = (c2, r2);
+                }
+            }
+        }
+        ring.tick(1000.0, &[]);
+        ring.tick(1000.0, &[]);
+        assert!(ring.next_circle().is_none());
+    }
 }
 
 #[cfg(test)]

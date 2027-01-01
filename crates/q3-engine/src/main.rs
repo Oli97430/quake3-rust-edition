@@ -6,6 +6,8 @@
 
 mod ambience;
 mod skydive;
+mod vehicle;
+mod video;
 mod app;
 mod editor;
 #[allow(dead_code)]

@@ -82,6 +82,9 @@ struct MeshRange {
 }
 
 struct KindGpu {
+    /// Le type porte des matières (feuillage, écorce, roche, palme) :
+    /// faux pour l'herbe et les fleurs, dessinées au niveau léger.
+    detailed: bool,
     near: MeshRange,
     far: Option<(MeshRange, f32)>,
     max_dist: f32,
@@ -113,8 +116,78 @@ pub struct SceneryStats {
     pub triangles_drawn: u32,
 }
 
+/// Côté de la texture de bruit des matières (texels).
+const NOISE_SIZE: u32 = 256;
+
+/// Texture de bruit **raccordable** des matières, avec sa chaîne de mips :
+/// quatre canaux indépendants de bruit de valeur à trois octaves (16, 32
+/// et 64 cellules par côté). Lue par `scenery.wgsl::mat_tex`.
+fn noise_mips() -> Vec<Vec<u8>> {
+    let n = NOISE_SIZE as usize;
+    let hash = |x: u32, y: u32, seed: u32| -> f32 {
+        let mut h = x.wrapping_mul(0x27d4_eb2d) ^ y.wrapping_mul(0x1656_67b1) ^ seed.wrapping_mul(0x9e37_79b9);
+        h = (h ^ (h >> 15)).wrapping_mul(0x85eb_ca6b);
+        h = (h ^ (h >> 13)).wrapping_mul(0xc2b2_ae35);
+        ((h ^ (h >> 16)) >> 8) as f32 / 16_777_216.0
+    };
+    let octave = |u: f32, v: f32, period: u32, seed: u32| -> f32 {
+        let (x, y) = (u * period as f32, v * period as f32);
+        let (ix, iy) = (x.floor() as u32, y.floor() as u32);
+        let (fx, fy) = (x - x.floor(), y - y.floor());
+        let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+        let at = |dx: u32, dy: u32| hash((ix + dx) % period, (iy + dy) % period, seed);
+        let top = at(0, 0) + (at(1, 0) - at(0, 0)) * sx;
+        let bottom = at(0, 1) + (at(1, 1) - at(0, 1)) * sx;
+        top + (bottom - top) * sy
+    };
+    let mut base = vec![0u8; n * n * 4];
+    for y in 0..n {
+        for x in 0..n {
+            let (u, v) = (x as f32 / n as f32, y as f32 / n as f32);
+            for c in 0..4u32 {
+                let f = octave(u, v, 16, c * 3 + 1) * 0.55
+                    + octave(u, v, 32, c * 3 + 2) * 0.30
+                    + octave(u, v, 64, c * 3 + 3) * 0.15;
+                // Étale l'histogramme : le bruit sommé se tasse autour de 0,5.
+                let f = ((f - 0.5) * 1.9 + 0.5).clamp(0.0, 1.0);
+                base[(y * n + x) * 4 + c as usize] = (f * 255.0) as u8;
+            }
+        }
+    }
+    let mut mips = vec![base];
+    let mut size = n;
+    while size > 1 {
+        let prev = &mips[mips.len() - 1];
+        let half = size / 2;
+        let mut next = vec![0u8; half * half * 4];
+        for y in 0..half {
+            for x in 0..half {
+                for c in 0..4 {
+                    let at = |dx: usize, dy: usize| prev[((y * 2 + dy) * size + x * 2 + dx) * 4 + c] as u32;
+                    next[(y * half + x) * 4 + c] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8;
+                }
+            }
+        }
+        mips.push(next);
+        size = half;
+    }
+    mips
+}
+
+/// Niveaux de rendu d'un lot (cf. `scenery.wgsl`) : léger (herbe,
+/// fleurs), lointain (matières grossières, sans découpe) et complet.
+const LEVEL_PLAIN: u8 = 0;
+const LEVEL_FAR: u8 = 1;
+const LEVEL_FULL: u8 = 2;
+/// Distance au-delà de laquelle le détail fin des matières est éteint —
+/// identique à la borne de `fine` dans `scenery.wgsl`.
+const FINE_DETAIL_RANGE: f32 = 2200.0;
+
 pub struct SceneryGpu {
     pipeline: wgpu::RenderPipeline,
+    /// Niveau lointain et niveau léger (mêmes données, shaders allégés).
+    far_pipeline: wgpu::RenderPipeline,
+    plain_pipeline: wgpu::RenderPipeline,
     /// Pipeline profondeur seule de la passe d'ombre.
     shadow_pipeline: wgpu::RenderPipeline,
     params_bind_group: wgpu::BindGroup,
@@ -127,7 +200,9 @@ pub struct SceneryGpu {
     slots: hashbrown::HashMap<u64, u32>,
     /// Lots à dessiner cette frame : `(secteur, lot, mesh)`, groupés par
     /// secteur. Réutilisé (pas d'alloc).
-    visible: Vec<(u32, u32, MeshRange)>,
+    /// Lots visibles : (secteur, lot, mesh, niveau, distance²), triés du
+    /// plus proche au plus lointain.
+    visible: Vec<(u32, u32, MeshRange, u8, f32)>,
     stats: SceneryStats,
 }
 
@@ -147,8 +222,10 @@ fn cell_size(max_dist: f32) -> f32 {
 impl SceneryGpu {
     /// `instances` : paires `(index du type, instance)` dans un ordre
     /// quelconque. `params` : soleil + fog (les mêmes que le terrain).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         camera_bgl: &wgpu::BindGroupLayout,
         kinds: &[SceneryKind],
         instances: Vec<(u16, SceneryInstance)>,
@@ -174,6 +251,7 @@ impl SceneryGpu {
         let kinds_gpu: Vec<KindGpu> = kinds
             .iter()
             .map(|k| KindGpu {
+                detailed: k.mesh.vertices.iter().any(|v| v.color[3] != 255),
                 near: push_mesh(&k.mesh),
                 far: k.far.as_ref().map(|(m, d)| (push_mesh(m), *d)),
                 max_dist: k.max_dist,
@@ -197,16 +275,61 @@ impl SceneryGpu {
         });
         let params_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scenery-params-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                // Texture de bruit des matières (feuillage, écorce, roche).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let mips = noise_mips();
+        let noise = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("scenery-noise"),
+                size: wgpu::Extent3d { width: NOISE_SIZE, height: NOISE_SIZE, depth_or_array_layers: 1 },
+                mip_level_count: mips.len() as u32,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::MipMajor,
+            &mips.concat(),
+        );
+        let noise_view = noise.create_view(&wgpu::TextureViewDescriptor::default());
+        let noise_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("scenery-noise-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scenery-params-ubo"),
@@ -216,10 +339,11 @@ impl SceneryGpu {
         let params_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scenery-params-bg"),
             layout: &params_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: params_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&noise_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&noise_sampler) },
+            ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scenery-pipeline-layout"),
@@ -267,14 +391,14 @@ impl SceneryGpu {
             multiview: None,
             cache: None,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scenery-pipeline"),
+        let make_pipeline = |label: &str, vs: &str, fs: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs_main",
+                entry_point: vs,
                 compilation_options: Default::default(),
-                buffers: &[vertex_layout, instance_layout],
+                buffers: &[vertex_layout.clone(), instance_layout.clone()],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -292,7 +416,7 @@ impl SceneryGpu {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs_main",
+                entry_point: fs,
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: SCENE_HDR_FORMAT,
@@ -303,11 +427,16 @@ impl SceneryGpu {
             multiview: None,
             cache: None,
         });
+        let pipeline = make_pipeline("scenery-pipeline", "vs_main", "fs_main");
+        let far_pipeline = make_pipeline("scenery-far-pipeline", "vs_main", "fs_far");
+        let plain_pipeline = make_pipeline("scenery-plain-pipeline", "vs_plain", "fs_plain");
 
         info!("scenery: {} types, {} sommets de mesh", kinds.len(), vertices.len());
 
         let mut gpu = Self {
             pipeline,
+            far_pipeline,
+            plain_pipeline,
             shadow_pipeline,
             params_bind_group,
             vertex_buffer,
@@ -419,16 +548,28 @@ impl SceneryGpu {
                 if d2 > kind.max_dist * kind.max_dist || !frustum.aabb_visible(b.min, b.max) {
                     continue;
                 }
-                let mesh = match kind.far {
-                    Some((far, switch)) if d2 > switch * switch => far,
-                    _ => kind.near,
+                let (mesh, distant) = match kind.far {
+                    Some((far, switch)) if d2 > switch * switch => (far, true),
+                    // Un type qui a une version lointaine garde le rendu complet
+                    // tant que la proche est affichée (ses touffes de feuilles
+                    // doivent rester découpées).
+                    _ => (kind.near, kind.far.is_none() && d2 > FINE_DETAIL_RANGE * FINE_DETAIL_RANGE),
                 };
-                self.visible.push((slot as u32, i as u32, mesh));
+                let level = match (kind.detailed, distant) {
+                    (false, _) => LEVEL_PLAIN,
+                    (true, true) => LEVEL_FAR,
+                    (true, false) => LEVEL_FULL,
+                };
+                self.visible.push((slot as u32, i as u32, mesh, level, d2));
                 stats.batches_drawn += 1;
                 stats.instances_drawn += b.count;
                 stats.triangles_drawn += b.count * mesh.index_count / 3;
             }
         }
+        // Du plus proche au plus lointain : ce qui est caché derrière un
+        // tronc ou un houppier déjà dessiné est écarté par le test de
+        // profondeur avant tout calcul de matière.
+        self.visible.sort_unstable_by(|a, b| a.4.total_cmp(&b.4));
         self.stats = stats;
     }
 
@@ -438,15 +579,23 @@ impl SceneryGpu {
         if self.visible.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(1, &self.params_bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         let mut bound = u32::MAX;
-        for (slot, i, mesh) in &self.visible {
+        let mut level = u8::MAX;
+        for (slot, i, mesh, lvl, _) in &self.visible {
             let Some(sector) = self.sectors.get(*slot as usize).and_then(Option::as_ref) else {
                 continue;
             };
+            if level != *lvl {
+                level = *lvl;
+                pass.set_pipeline(match level {
+                    LEVEL_FULL => &self.pipeline,
+                    LEVEL_FAR => &self.far_pipeline,
+                    _ => &self.plain_pipeline,
+                });
+            }
             if bound != *slot {
                 bound = *slot;
                 pass.set_vertex_buffer(1, sector.instance_buffer.slice(..));

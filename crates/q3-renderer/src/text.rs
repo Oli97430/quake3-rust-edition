@@ -395,6 +395,11 @@ impl TextRenderer {
         }
     }
 
+    /// Oublie tout ce qui a été émis depuis le début de la frame.
+    pub fn clear(&mut self) {
+        self.cpu.clear();
+    }
+
     /// Uploade les vertices au GPU et dessine dans la passe courante.
     pub fn flush<'a>(&'a mut self, pass: &mut wgpu::RenderPass<'a>) {
         if self.cpu.is_empty() {

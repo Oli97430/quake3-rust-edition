@@ -212,7 +212,16 @@ fn shade_water(in: VsOut, sand: vec3<f32>) -> vec3<f32> {
         let h0 = wave_height(p, t);
         let hx = wave_height(p + vec2<f32>(7.0, 0.0), t);
         let hy = wave_height(p + vec2<f32>(0.0, 7.0), t);
-        n = normalize(vec3<f32>((h0 - hx) * near, (h0 - hy) * near, 0.42));
+        n = vec3<f32>((h0 - hx) * near, (h0 - hy) * near, 0.42);
+        // **Clapotis** : rides fines poussées par le vent, tout près —
+        // c'est lui qui fait scintiller le soleil et frémir les reflets.
+        let close = 1.0 - smoothstep(500.0, 1300.0, in.view_dist);
+        if (close > 0.0) {
+            let rq = p * 0.13 + vec2<f32>(t * 1.3, t * 0.7);
+            let r0 = vnoise(rq);
+            n = n + vec3<f32>(r0 - vnoise(rq + vec2<f32>(0.45, 0.0)), r0 - vnoise(rq + vec2<f32>(0.0, 0.45)), 0.0) * 0.55 * close;
+        }
+        n = normalize(n);
     }
     // Houle du large : longues ondulations qui inclinent la surface.
     let swell_fade = 1.0 - smoothstep(9000.0, 26000.0, in.view_dist);
@@ -239,18 +248,31 @@ fn shade_water(in: VsOut, sand: vec3<f32>) -> vec3<f32> {
     var col = bottom * absorb + body * (1.0 - exp(-d * 0.05));
     // **Caustiques** : filets de lumière qui dansent sur les fonds clairs.
     if (near > 0.0 && d < 40.0) {
-        let ca = abs(vnoise(p * 0.105 + vec2<f32>(t * 0.42, t * 0.11)) - 0.5);
-        let cb = abs(vnoise(p * 0.137 - vec2<f32>(t * 0.13, t * 0.37)) - 0.5);
-        let web = smoothstep(0.075, 0.0, ca) + smoothstep(0.075, 0.0, cb);
-        col = col + vec3<f32>(0.42, 0.52, 0.36) * web * exp(-d / 11.0) * near * smoothstep(0.3, 2.5, d);
+        // Deux nappes de crêtes qui se croisent : la lumière ne se
+        // concentre qu'à leurs rencontres (réseau brisé et mouvant, pas
+        // des lignes de niveau continues). Elles sont vues à travers les
+        // vaguelettes, donc décalées comme le fond.
+        let cp = bp * 0.085;
+        let ca = 1.0 - abs(2.0 * vnoise(cp + vec2<f32>(t * 0.34, t * 0.09)) - 1.0);
+        let cb = 1.0 - abs(2.0 * vnoise(cp * 1.31 - vec2<f32>(t * 0.11, t * 0.29) + vec2<f32>(4.0, 9.0)) - 1.0);
+        let web = ca * cb;
+        let net = web * web * web * 2.6 + smoothstep(0.80, 0.97, max(ca, cb)) * 0.22;
+        col = col + vec3<f32>(0.42, 0.52, 0.36) * net * exp(-d / 11.0) * near * smoothstep(0.3, 2.5, d);
     }
     col = col * (amb * 0.50 + sun_col * 0.50 * max(dot(n, l), 0.0)) * tparams.sun_dir.w;
 
     // Reflet du ciel (Fresnel de Schlick) + éclat du soleil.
     let fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
     let refl = reflect(-v, n);
+    // Même dégradé que le ciel (cf. sky.wgsl) ; au couchant, le côté du
+    // soleil rougit.
+    let ember = atmo_dusk(l.z) * pow(max(dot(normalize(refl.xy + vec2<f32>(0.0001, 0.0)), normalize(l.xy + vec2<f32>(0.0001, 0.0))), 0.0), 2.0);
     let sky = atmo_sky(
-        mix(vec3<f32>(0.58, 0.76, 0.92), vec3<f32>(0.16, 0.38, 0.74), clamp(refl.z, 0.0, 1.0)),
+        mix(
+            mix(vec3<f32>(0.44, 0.66, 0.88), vec3<f32>(1.0, 0.46, 0.16), ember * 0.7),
+            vec3<f32>(0.10, 0.28, 0.66),
+            clamp(refl.z * 1.4, 0.0, 1.0),
+        ),
         l.z,
     );
     // **Reflet du décor** : marche du rayon réfléchi dans l'image
@@ -280,8 +302,12 @@ fn shade_water(in: VsOut, sand: vec3<f32>) -> vec3<f32> {
         }
     }
     col = mix(col, mirror, fresnel * 0.9);
-    let glint = pow(max(dot(refl, l), 0.0), 220.0);
-    col = col + sun_col * glint * 2.2 * near;
+    // Éclat du soleil : étincelles de près, longue traînée au large.
+    let rl = max(dot(refl, l), 0.0);
+    col = col + sun_col * (pow(rl, 220.0) * 2.6 * near + pow(rl, 160.0) * 0.50 * (1.0 - 0.6 * near));
+    // Lumière qui traverse le dos des vagues quand on regarde vers le soleil.
+    let back = pow(max(dot(-v, vec3<f32>(l.x, l.y, 0.0)), 0.0), 3.0) * (1.0 - n.z) * 6.0;
+    col = col + SEA_SHALLOW * sun_col * back * 0.35 * exp(-d / 90.0) * tparams.sun_dir.w;
     let white = vec3<f32>(0.96, 0.98, 1.0) * (amb * 0.55 + sun_col * 0.45);
 
     // Moutons : crêtes blanches au large, là où la houle culmine.
@@ -312,9 +338,9 @@ fn shade_water(in: VsOut, sand: vec3<f32>) -> vec3<f32> {
 
 // Atmosphère commune à la terre et à la mer (cf. atmo.wgsl).
 fn apply_fog(color: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
-    let sz = atmo_sun(camera.time_info, tparams.sun_dir.xyz).z;
+    let sun = atmo_sun(camera.time_info, tparams.sun_dir.xyz);
     let veil = atmo_veil(
-        camera.view_pos.xyz, pos, camera.time_info.x, sz,
+        camera.view_pos.xyz, pos, camera.time_info.x, sun,
         tparams.fog_color, tparams.fog_params,
         tparams.mist[0], tparams.mist[1], tparams.mist[2],
     );
@@ -404,10 +430,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let near = 1.0 - smoothstep(500.0, 2500.0, in.view_dist);
     var rock_mat = rock;
     var sand_mat = sand;
+    if (tparams.fog_color.a > 1.5 && (in.splat.x + cliff_factor) > 0.15) {
+        // **Remparts vus de loin** : coulées empilées (strates), ravines
+        // qui dévalent la pente et basalte oxydé brun-rouge par plages —
+        // une paroi n'est plus un aplat gris.
+        let p = in.world_pos.xy;
+        let warp = vnoise(p * 0.00035) * 5.0;
+        let strata = vnoise(vec2<f32>(in.world_pos.z * 0.0042 + warp, 7.0));
+        let down = in.normal.xy / max(length(in.normal.xy), 0.05);
+        let across = dot(p, vec2<f32>(-down.y, down.x));
+        let gully = vnoise(vec2<f32>(across * 0.0032, in.world_pos.z * 0.00035 + 3.0));
+        let rust = smoothstep(0.45, 0.75, vnoise(p * 0.00021 + vec2<f32>(13.0, 41.0)));
+        var far_rock = rock * (0.55 + 0.75 * strata) * (0.62 + 0.70 * smoothstep(0.25, 0.70, gully));
+        far_rock = mix(far_rock, far_rock * vec3<f32>(2.1, 1.15, 0.70), rust * 0.6);
+        // Végétation accrochée aux replats des parois.
+        let ledge = smoothstep(0.62, 0.78, strata) * (1.0 - smoothstep(0.45, 0.80, slope));
+        far_rock = mix(far_rock, VEG_DARK * 2.2, ledge * 0.55);
+        rock_mat = far_rock;
+    }
+    let rock_base = rock_mat;
     if (near > 0.0) {
         let p = in.world_pos.xy;
         veg = mat_grass(veg, p, near);
-        rock_mat = mat_rock(rock, in.world_pos, slope, near);
+        if (tparams.fog_color.a > 1.5 && in.splat.w > 0.05) {
+            // **Sous-bois** : litière de feuilles mortes et terre humide
+            // sous le couvert, par plaques, à la place de l'herbe rase.
+            let leaf = vnoise(p * 0.9);
+            let litter = smoothstep(0.35, 0.65, vnoise(p * 0.017 + vec2<f32>(5.0, 71.0)) * 0.6 + leaf * 0.4);
+            let dead = mix(vec3<f32>(0.050, 0.030, 0.014), vec3<f32>(0.230, 0.120, 0.040), leaf);
+            veg = mix(veg, dead, litter * clamp(in.splat.w * 1.6, 0.0, 1.0) * near * 0.80);
+        }
+        rock_mat = mat_rock(rock_base, in.world_pos, slope, near);
         sand_mat = mat_sand(sand, p, near);
         // Micro-relief : pente de la hauteur fictive par différences finies.
         let rockiness = clamp(in.splat.x + cliff_factor, 0.0, 1.0);

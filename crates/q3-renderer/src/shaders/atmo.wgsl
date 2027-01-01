@@ -159,7 +159,7 @@ fn atmo_veil(
     cam: vec3<f32>,
     pos: vec3<f32>,
     t: f32,
-    sz: f32,
+    sun: vec3<f32>,
     fog_color: vec4<f32>,
     fog_params: vec4<f32>,
     m0: vec4<f32>,
@@ -167,6 +167,7 @@ fn atmo_veil(
     m2: vec4<f32>,
 ) -> vec4<f32> {
     let scale = fog_color.a;
+    let sz = sun.z;
     let view_dist = distance(cam, pos);
     var add = vec3<f32>(0.0, 0.0, 0.0);
     var keep = 1.0;
@@ -205,7 +206,21 @@ fn atmo_veil(
         }
     }
     let lin = clamp((view_dist - fog_params.x) / max(fog_params.y - fog_params.x, 1.0), 0.0, 1.0);
-    let fog_t = pow(lin, 1.6) * fog_params.z;
+    var fog_t = pow(lin, 1.6) * fog_params.z;
     let fog_col = mix(fog_color.rgb, vec3<f32>(0.30, 0.50, 0.75), clamp(pos.z / (1200.0 * scale), 0.0, 1.0));
-    return vec4<f32>(add * (1.0 - fog_t) + atmo_sky(fog_col, sz) * fog_t, keep * (1.0 - fog_t));
+    var fog_rgb = atmo_sky(fog_col, sz);
+    if (scale > 1.5) {
+        // **Perspective aérienne** : voile bleuté qui s'épaissit avec la
+        // distance et s'accumule au fond des vallées — les plans du relief
+        // se détachent les uns des autres bien avant le brouillard.
+        let low = exp(-max(0.5 * (cam.z + pos.z), 0.0) / (1500.0 * scale));
+        let haze = (1.0 - exp(-view_dist / (9000.0 * scale))) * (0.08 + 0.24 * low);
+        fog_t = 1.0 - (1.0 - fog_t) * (1.0 - haze);
+        // **Diffusion vers le soleil** : la brume s'embrase quand on
+        // regarde vers lui (doré le jour, orangé au couchant).
+        let toward = max(dot((pos - cam) / max(view_dist, 1.0), sun), 0.0);
+        let glow = toward * toward * toward * toward;
+        fog_rgb = fog_rgb + atmo_sun_color(sz) * (glow * 0.45 + glow * glow * glow * 0.9) * atmo_day(sz + 0.12);
+    }
+    return vec4<f32>(add * (1.0 - fog_t) + fog_rgb * fog_t, keep * (1.0 - fog_t));
 }

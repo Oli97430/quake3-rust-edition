@@ -53,7 +53,28 @@ pub enum MenuPage {
     /// **Map downloader** (v0.9.5++) — liste des maps community du
     /// catalogue + statut de téléchargement.  Click → lance DL.
     MapDownloader,
+    /// **Battle Royale Réunion** — lieu de largage, nombre de bots,
+    /// lancement du match ou exploration libre de l'île.
+    BattleRoyale,
 }
+
+/// Lieux de largage proposés : libellé affiché, clé passée à la commande
+/// `br` (cf. `app::place_key`).
+pub const BR_ZONES: &[(&str, &str)] = &[
+    ("WHOLE ISLAND", "island"),
+    ("RANDOM PLACE", "random"),
+    ("L'HERMITAGE", "hermitage"),
+    ("SAINT-GILLES", "saintgilles"),
+    ("BOUCAN CANOT", "boucan"),
+    ("SAINT-DENIS", "saintdenis"),
+    ("SAINT-PIERRE", "saintpierre"),
+    ("LE PORT", "leport"),
+    ("MAFATE", "mafate"),
+    ("CILAOS", "cilaos"),
+    ("LA FOURNAISE", "fournaise"),
+    ("PITON DES NEIGES", "neiges"),
+    ("MAIDO", "maido"),
+];
 
 /// Action retournée par le menu à l'App. `None` = aucun effet ; l'App
 /// continue à router les inputs au menu.
@@ -88,6 +109,11 @@ pub enum MenuAction {
     /// **Editor mode** (v0.9.6) — bascule le mode éditeur de props
     /// GLB.  L'App ferme le menu et active `editor_enabled`.
     ToggleEditor,
+    /// **Battle Royale Réunion** — charge l'île ; `Some(lieu)` lance un
+    /// match en zone sur ce lieu, `None` l'exploration libre.
+    StartBattleRoyale(Option<String>),
+    /// Joue le trailer en plein écran, avec le son.
+    PlayTrailer,
 }
 
 /// Rectangle cliquable en pixels écran — utilisé à la fois pour le dessin
@@ -173,6 +199,16 @@ pub struct Menu {
     /// Status courant du job de DL (texte court à afficher en haut
     /// de la page MapDownloader).  Vide si idle.
     pub mapdl_status: String,
+    /// Lieu de largage choisi (index dans [`BR_ZONES`]).
+    pub br_zone_idx: usize,
+    /// Un fond vidéo est affiché derrière le menu : le voile reste
+    /// translucide au lieu d'un aplat opaque.
+    pub backdrop: bool,
+    /// Horloge du menu (secondes) — anime la sélection.
+    pub time: f32,
+    /// Écran de chargement : titre affiché à la place du menu pendant
+    /// qu'une carte se charge.
+    pub loading: Option<&'static str>,
 }
 
 impl Menu {
@@ -180,8 +216,6 @@ impl Menu {
     const PLAY_VISIBLE: usize = 14;
     /// Hauteur d'une ligne de menu, en pixels.
     const LINE_H: f32 = 36.0;
-    /// Scale du texte des items (font 8×8 * scale).
-    const ITEM_SCALE: f32 = 3.0;
     /// Scale du titre.
     const TITLE_SCALE: f32 = 6.0;
 
@@ -202,6 +236,10 @@ impl Menu {
             music_scroll: 0,
             mapdl_catalog: Vec::new(),
             mapdl_status: String::new(),
+            br_zone_idx: 0,
+            backdrop: false,
+            time: 0.0,
+            loading: None,
         }
     }
 
@@ -305,8 +343,9 @@ impl Menu {
     fn item_count(&self) -> usize {
         match self.page {
             MenuPage::Root => {
-                // PLAY, OPTIONS, QUIT, (+ RESUME si in_game).
-                3 + if self.in_game { 1 } else { 0 }
+                // ARENA, BATTLE ROYALE, TRAILER, OPTIONS, QUIT
+                // (+ RESUME si in_game).
+                5 + if self.in_game { 1 } else { 0 }
             }
             MenuPage::Play => 1 + self.map_list.len(),
             MenuPage::Options => {
@@ -342,6 +381,8 @@ impl Menu {
                 // BACK + N entrées catalogue (cap 12 visibles).
                 1 + self.mapdl_catalog.len().min(12)
             }
+            // BACK + lieu + bots + START + FREE ROAM.
+            MenuPage::BattleRoyale => 5,
         }
     }
 
@@ -383,13 +424,13 @@ impl Menu {
                 return self.activate_selected(cvars);
             }
             KeyCode::ArrowLeft => match self.page {
-                MenuPage::Gameplay | MenuPage::Video | MenuPage::Audio => {
+                MenuPage::Gameplay | MenuPage::Video | MenuPage::Audio | MenuPage::BattleRoyale => {
                     self.adjust_option(self.selected, -1, cvars);
                 }
                 _ => {}
             },
             KeyCode::ArrowRight => match self.page {
-                MenuPage::Gameplay | MenuPage::Video | MenuPage::Audio => {
+                MenuPage::Gameplay | MenuPage::Video | MenuPage::Audio | MenuPage::BattleRoyale => {
                     self.adjust_option(self.selected, 1, cvars);
                 }
                 _ => {}
@@ -474,8 +515,10 @@ impl Menu {
                 match logical {
                     0 => return MenuAction::Resume,
                     1 => self.go(MenuPage::Play),
-                    2 => self.go(MenuPage::Options),
-                    3 => return MenuAction::Quit,
+                    2 => self.go(MenuPage::BattleRoyale),
+                    3 => return MenuAction::PlayTrailer,
+                    4 => self.go(MenuPage::Options),
+                    5 => return MenuAction::Quit,
                     _ => {}
                 }
             }
@@ -551,6 +594,20 @@ impl Menu {
                     }
                 }
             }
+            MenuPage::BattleRoyale => match self.selected {
+                0 => self.go(MenuPage::Root),
+                1 | 2 => self.adjust_option(self.selected, 1, cvars),
+                3 => {
+                    self.open = false;
+                    let key = BR_ZONES[self.br_zone_idx.min(BR_ZONES.len() - 1)].1;
+                    return MenuAction::StartBattleRoyale(Some(key.to_string()));
+                }
+                4 => {
+                    self.open = false;
+                    return MenuAction::StartBattleRoyale(None);
+                }
+                _ => {}
+            },
         }
         MenuAction::None
     }
@@ -606,6 +663,19 @@ impl Menu {
                 }
                 _ => {}
             },
+            MenuPage::BattleRoyale => match index {
+                1 => {
+                    let n = BR_ZONES.len() as i32;
+                    self.br_zone_idx = (self.br_zone_idx as i32 + dir).rem_euclid(n) as usize;
+                }
+                2 => {
+                    let (name, default) = self.br_bots_cvar();
+                    let cur = cvars.get_i32(name).unwrap_or(default);
+                    let new = (cur + dir).clamp(1, 99);
+                    let _ = cvars.set(name, &format!("{new}"));
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -614,386 +684,342 @@ impl Menu {
     //   Layout + Draw
     // ============================================================
 
+    /// Cvar du nombre de bots pour le lieu choisi, et sa valeur par
+    /// défaut : l'île entière a son propre réglage (bien plus de monde).
+    fn br_bots_cvar(&self) -> (&'static str, i32) {
+        if BR_ZONES[self.br_zone_idx.min(BR_ZONES.len() - 1)].1 == "island" {
+            ("br_island_crowd", 98)
+        } else {
+            ("br_zone_bots", 11)
+        }
+    }
+
+    /// Échelle de l'interface : 1.0 sur un écran de 1080 lignes.
+    fn ui_scale(fb_h: f32) -> f32 {
+        (fb_h / 1080.0).clamp(0.7, 2.0)
+    }
+
+    /// Cadre utile, centré (les écrans très larges gardent des marges) :
+    /// `(x gauche, largeur, largeur de la colonne d'items)`.
+    fn frame(fb_w: f32, fb_h: f32) -> (f32, f32, f32) {
+        let ui = Self::ui_scale(fb_h);
+        let w = (fb_w * 0.92).min(1760.0 * ui);
+        let col = (680.0 * ui).min(w);
+        ((fb_w - w) * 0.5, w, col)
+    }
+
+    /// Page à lignes serrées (listes de cartes, de musiques…) ?
+    fn is_list_page(&self) -> bool {
+        matches!(self.page, MenuPage::Play | MenuPage::Music | MenuPage::MapDownloader)
+    }
+
     /// Calcule les rectangles cliquables des items de la page courante.
     /// L'ordre du `Vec` correspond à `selected` — `rects[self.selected]`
     /// est toujours l'item actif clavier.
     fn layout(&self, fb_w: f32, fb_h: f32) -> Vec<ItemRect> {
-        let mut out = Vec::new();
-        let item_w = (fb_w * 0.5).max(320.0);
-        let x = (fb_w - item_w) * 0.5;
-        let mut y = fb_h * 0.25 + Self::TITLE_SCALE * 8.0 + 40.0;
-        let line_h = Self::LINE_H;
-
-        match self.page {
-            MenuPage::Root => {
-                let mut items: Vec<&str> = Vec::with_capacity(4);
-                if self.in_game {
-                    items.push("RESUME");
-                }
-                items.push("PLAY");
-                items.push("OPTIONS");
-                items.push("QUIT");
-                for _ in items {
-                    out.push(ItemRect { x, y, w: item_w, h: line_h });
-                    y += line_h + 8.0;
-                }
-            }
-            MenuPage::Play => {
-                out.push(ItemRect { x, y, w: item_w, h: line_h });
-                y += line_h + 16.0;
-                let visible_end = (self.play_scroll + Self::PLAY_VISIBLE)
-                    .min(self.map_list.len());
-                for _ in self.play_scroll..visible_end {
-                    out.push(ItemRect { x, y, w: item_w, h: line_h });
-                    y += line_h + 2.0;
-                }
-                // Les maps hors de la fenêtre scrollée ont un rect
-                // "fantôme" (hors écran) pour garder l'indexation stable.
-                // Sans ça, `selected` pointerait vers le mauvais item.
-                let total_maps = self.map_list.len();
-                for _ in visible_end..(self.play_scroll + total_maps - visible_end + self.play_scroll) {
-                    out.push(ItemRect { x, y: -1000.0, w: 0.0, h: 0.0 });
-                }
-                // Simplification : on émet autant de rects que d'items
-                // (BACK + toutes les maps) ; ceux hors-écran sont marqués
-                // (-1000, 0, 0). On corrige ici pour rester simple :
-                out.clear();
-                out.push(ItemRect {
-                    x,
-                    y: fb_h * 0.25 + Self::TITLE_SCALE * 8.0 + 40.0,
-                    w: item_w,
-                    h: line_h,
-                });
-                let mut yy = fb_h * 0.25 + Self::TITLE_SCALE * 8.0 + 40.0 + line_h + 16.0;
-                for i in 0..self.map_list.len() {
-                    let visible = i >= self.play_scroll
-                        && i < self.play_scroll + Self::PLAY_VISIBLE;
-                    if visible {
-                        out.push(ItemRect { x, y: yy, w: item_w, h: line_h });
-                        yy += line_h + 2.0;
-                    } else {
-                        out.push(ItemRect { x: -1000.0, y: -1000.0, w: 0.0, h: 0.0 });
-                    }
+        let ui = Self::ui_scale(fb_h);
+        let (x, _, w) = Self::frame(fb_w, fb_h);
+        let list = self.is_list_page();
+        let h = if list { 34.0 * ui } else { Self::LINE_H * 1.25 * ui };
+        let gap = if list { 2.0 } else { 8.0 * ui };
+        let mut y = fb_h * 0.30;
+        let mut out = Vec::with_capacity(self.item_count());
+        if self.page == MenuPage::Play {
+            // BACK, puis la fenêtre visible de la liste ; les cartes hors
+            // fenêtre gardent un rectangle vide pour que l'index reste
+            // aligné sur `selected`.
+            out.push(ItemRect { x, y, w, h });
+            y += h + 14.0 * ui;
+            for i in 0..self.map_list.len() {
+                if i >= self.play_scroll && i < self.play_scroll + Self::PLAY_VISIBLE {
+                    out.push(ItemRect { x, y, w, h });
+                    y += h + gap;
+                } else {
+                    out.push(ItemRect { x: -1000.0, y: -1000.0, w: 0.0, h: 0.0 });
                 }
             }
-            MenuPage::Options => {
-                for _ in 0..self.item_count() {
-                    out.push(ItemRect { x, y, w: item_w, h: line_h });
-                    y += line_h + 12.0;
-                }
-            }
-            MenuPage::Gameplay | MenuPage::Video | MenuPage::Audio => {
-                for _ in 0..self.item_count() {
-                    out.push(ItemRect { x, y, w: item_w, h: line_h });
-                    y += line_h + 10.0;
-                }
-            }
-            MenuPage::Music => {
-                for _ in 0..self.item_count() {
-                    out.push(ItemRect { x, y, w: item_w, h: line_h });
-                    y += line_h + 4.0; // tracks compactées
-                }
-            }
-            MenuPage::MapDownloader => {
-                for _ in 0..self.item_count() {
-                    out.push(ItemRect { x, y, w: item_w, h: line_h });
-                    y += line_h + 4.0;
-                }
+            return out;
+        }
+        for i in 0..self.item_count() {
+            out.push(ItemRect { x, y, w, h });
+            y += h + gap;
+            // (Un peu d'air après BACK.)
+            if i == 0 && self.page != MenuPage::Root {
+                y += 10.0 * ui;
             }
         }
         out
     }
 
+    /// Coupe `text` en lignes d'au plus `max` caractères, sur les espaces.
+    fn wrap(text: &str, max: usize) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut line = String::new();
+        for word in text.split_whitespace() {
+            if !line.is_empty() && line.len() + 1 + word.len() > max.max(1) {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        lines
+    }
+
+    /// Titre de la page (fil d'Ariane et grand titre).
+    fn page_title(&self) -> &'static str {
+        match self.page {
+            MenuPage::Root => "MAIN MENU",
+            MenuPage::Play => "ARENA",
+            MenuPage::Options => "OPTIONS",
+            MenuPage::Gameplay => "GAMEPLAY",
+            MenuPage::Video => "VIDEO",
+            MenuPage::Audio => "AUDIO",
+            MenuPage::Music => "MUSIC PLAYER",
+            MenuPage::MapDownloader => "MAP DOWNLOADER",
+            MenuPage::BattleRoyale => "BATTLE ROYALE",
+        }
+    }
+
+    /// Texte d'aide de l'item sélectionné (panneau de droite).
+    fn describe(&self) -> &'static str {
+        let root = self.selected + usize::from(!self.in_game);
+        match (self.page, self.selected) {
+            (MenuPage::Root, _) => match root {
+                0 => "Back to the fight.",
+                1 => "Classic arena deathmatch against bots. Pick any installed map.",
+                2 => "Reunion Island at real scale. Drop from the plane, loot the camps, \
+                      drive buggies and boats, and be the last one standing as the ring closes.",
+                3 => "Watch the Rust Arena trailer.",
+                4 => "Controls, display, sound and map downloads.",
+                _ => "Leave the game. Settings are saved.",
+            },
+            (MenuPage::BattleRoyale, 1) => "WHOLE ISLAND: the ring starts around all of Reunion and closes in over \
+                                            fifteen minutes. Or pick one place for a short match in a small zone.",
+            (MenuPage::BattleRoyale, 2) => "Number of bots dropped with you. Up to 99.",
+            (MenuPage::BattleRoyale, 3) => "Board the plane. SPACE to jump, SPACE again to fire the jetpack, \
+                                            E to open crates and drive, M for the zone map.",
+            (MenuPage::BattleRoyale, 4) => "Explore the whole island alone: no bots, no ring. \
+                                            M opens the map, buggies and boats are waiting.",
+            (MenuPage::Play, 0) | (MenuPage::Options, 0) | (MenuPage::BattleRoyale, 0) => "Return to the main menu.",
+            (MenuPage::Play, _) => "Load this arena.",
+            (MenuPage::Options, 1) => "Mouse sensitivity, field of view, pitch inversion.",
+            (MenuPage::Options, 2) => "Resolution, fullscreen, vsync, bloom.",
+            (MenuPage::Options, 3) => "Volumes and the music player.",
+            (MenuPage::Options, 4) => "Download community maps. They appear under ARENA.",
+            (MenuPage::Options, 5) => "Place and move props in the current map.",
+            (MenuPage::Gameplay, 1) => "How fast the view turns with the mouse.",
+            (MenuPage::Gameplay, 2) => "Horizontal field of view, in degrees.",
+            (MenuPage::Gameplay, 3) => "Push the mouse forward to look down.",
+            (MenuPage::Gameplay, 4) => "Smooths mouse movement. 0 is raw input.",
+            (MenuPage::Video, 1) => "Pick a size with LEFT and RIGHT, then APPLY.",
+            (MenuPage::Video, 2) => "Borderless fullscreen.",
+            (MenuPage::Video, 3) => "Syncs frames to the display. Takes effect after a restart.",
+            (MenuPage::Video, 4) => "Glow around bright lights.",
+            (MenuPage::Video, 5) => "Resize the window to the chosen resolution.",
+            (MenuPage::Audio, 1) => "Overall volume.",
+            (MenuPage::Audio, 2) => "Weapons, impacts, footsteps.",
+            (MenuPage::Audio, 3) => "Background music.",
+            (MenuPage::Audio, 4) => "Play your own .ogg, .wav or .mp3 files.",
+            (MenuPage::Music, 1) => "Silence the background music.",
+            (MenuPage::Music, _) => "Play this track in a loop.",
+            (MenuPage::MapDownloader, _) => "Download and install this map.",
+            _ => "Go back.",
+        }
+    }
+
     /// Dessine le menu. L'App l'appelle *après* le reste du HUD pour
-    /// qu'il soit au premier plan. Un bandeau opaque dim l'arrière-plan.
+    /// qu'il soit au premier plan.
     ///
-    /// **Refonte v0.9.5 — look moderne** :
-    /// * fond gradient (anthracite → bleu nuit) au lieu d'un aplat
-    /// * vignette sombre sur les bords pour cadrer le regard
-    /// * panel central glassy (rect avec bordure orange + double layer)
-    /// * items en cards (fond + bordure + ombre portée)
-    /// * indicateur de sélection : barre orange + chevron `▶` à gauche
-    /// * footer pillé sur fond translucide pour rester lisible
+    /// **Refonte v0.10** : colonne d'items à gauche d'un cadre centré,
+    /// valeurs alignées à droite, panneau d'aide pour l'item sélectionné,
+    /// fil d'Ariane en haut, rappel des touches en bas. Avec un fond
+    /// vidéo (`backdrop`), le voile reste translucide et s'épaissit côté
+    /// texte pour garder la lisibilité.
     pub fn draw(&self, r: &mut Renderer, cvars: &CvarRegistry, fb_w: f32, fb_h: f32) {
         if !self.open {
             return;
         }
+        let ui = Self::ui_scale(fb_h);
+        let (x0, frame_w, col_w) = Self::frame(fb_w, fb_h);
+        let orange = crate::logo::palette::ORANGE;
+        let ink = [0.02, 0.03, 0.05];
 
-        // ─────────── Arrière-plan moderne (v0.9.5++) ───────────
-        // 1) base très sombre quasi-noir avec très léger bleu (clean)
-        let bg_alpha = if self.in_game { 0.88 } else { 1.0 };
-        r.push_rect(0.0, 0.0, fb_w, fb_h, [0.02, 0.03, 0.05, bg_alpha]);
-        // 2) **Radial vignette** approximé en bandes empilées concentriques
-        //    autour du centre — donne un focus "cinéma" doux.
-        let vignette_steps = 12;
-        for i in 0..vignette_steps {
-            let t = i as f32 / vignette_steps as f32;
-            // Bandes horizontales du haut (assombrissement progressif).
-            let band_h = fb_h * 0.05;
-            let y_top = i as f32 * band_h;
-            let y_bot = fb_h - (i as f32 + 1.0) * band_h;
-            let a = 0.04 * (1.0 - t);
-            r.push_rect(0.0, y_top, fb_w, band_h, [0.0, 0.0, 0.0, a * bg_alpha]);
-            r.push_rect(0.0, y_bot, fb_w, band_h, [0.0, 0.0, 0.0, a * bg_alpha]);
+        // ─────────── Écran de chargement ───────────
+        if let Some(title) = self.loading {
+            r.push_rect(0.0, 0.0, fb_w, fb_h, [ink[0], ink[1], ink[2], if self.backdrop { 0.78 } else { 1.0 }]);
+            let scale = 4.0 * ui;
+            let tw = title.len() as f32 * 8.0 * scale;
+            let y = fb_h * 0.44;
+            r.push_text((fb_w - tw) * 0.5, y, scale, [1.0, 1.0, 1.0, 1.0], title);
+            r.push_rect((fb_w - tw) * 0.5, y + 8.0 * scale + 12.0 * ui, tw, 4.0 * ui, [orange[0], orange[1], orange[2], 1.0]);
+            let sub = "BUILDING TERRAIN, FOREST AND ROADS";
+            let ss = 1.5 * ui;
+            r.push_text((fb_w - sub.len() as f32 * 8.0 * ss) * 0.5, y + 8.0 * scale + 30.0 * ui, ss, [0.75, 0.82, 0.92, 1.0], sub);
+            return;
         }
-        // 3) **Diagonal stripes pattern** — un grain visuel subtil qui
-        //    casse l'aplat noir. 12 bandes diagonales, alpha très bas.
-        let stripe_count = 14;
-        let stripe_gap = fb_w / stripe_count as f32;
-        for i in 0..stripe_count {
-            let x0 = (i as f32) * stripe_gap;
-            // Bande verticale fine légèrement orangée — accent map maker.
-            r.push_rect(x0, 0.0, 1.0, fb_h, [1.0, 0.55, 0.20, 0.025 * bg_alpha]);
+
+        // ─────────── Voile ───────────
+        // (En partie : voile léger, le jeu reste visible derrière la pause.)
+        let veil = if self.backdrop { 0.20 } else if self.in_game { 0.55 } else { 1.0 };
+        r.push_rect(0.0, 0.0, fb_w, fb_h, [ink[0], ink[1], ink[2], veil]);
+        // Dégradé sombre côté texte (16 bandes, opaque à gauche du cadre).
+        let fade_w = x0 + col_w * 1.6;
+        let bands = 16;
+        for i in 0..bands {
+            let t = i as f32 / bands as f32;
+            let a = 0.07 * (1.0 - t);
+            r.push_rect(0.0, 0.0, fade_w * (1.0 - t), fb_h, [ink[0], ink[1], ink[2], a]);
         }
-        // 4) **Side accent bars** — 6px de chaque côté orange dégradé,
-        //    rappel de l'identité visuelle Q3 sans bouffer le centre.
-        let accent_w = 6.0_f32;
-        let accent_segments = 16;
-        let seg_h = fb_h / accent_segments as f32;
-        for i in 0..accent_segments {
-            let t = (i as f32 / accent_segments as f32 - 0.5).abs() * 2.0;
-            let alpha = (1.0 - t) * 0.85;
-            let y = i as f32 * seg_h;
-            r.push_rect(0.0, y, accent_w, seg_h + 1.0, [1.0, 0.50, 0.12, alpha * bg_alpha]);
-            r.push_rect(fb_w - accent_w, y, accent_w, seg_h + 1.0, [1.0, 0.50, 0.12, alpha * bg_alpha]);
+        // Bandes haut et bas : cadrage « cinéma ».
+        let bar_h = 64.0 * ui;
+        r.push_rect(0.0, 0.0, fb_w, bar_h, [0.0, 0.0, 0.0, 0.62]);
+        r.push_rect(0.0, bar_h, fb_w, 2.0, [orange[0], orange[1], orange[2], 0.9]);
+        r.push_rect(0.0, fb_h - bar_h, fb_w, bar_h, [0.0, 0.0, 0.0, 0.62]);
+        r.push_rect(0.0, fb_h - bar_h - 1.0, fb_w, 1.0, [1.0, 1.0, 1.0, 0.10]);
+
+        // ─────────── Fil d'Ariane et version ───────────
+        let crumb_scale = 2.0 * ui;
+        let crumb_y = (bar_h - crumb_scale * 8.0) * 0.5;
+        let home = "Q3 RUST";
+        r.push_text(x0, crumb_y, crumb_scale, orange, home);
+        let mut cx = x0 + (home.len() as f32 + 1.0) * 8.0 * crumb_scale;
+        let trail: Vec<&str> = match self.page {
+            MenuPage::Root => vec![],
+            MenuPage::Gameplay | MenuPage::Video | MenuPage::Audio | MenuPage::MapDownloader => {
+                vec!["OPTIONS", self.page_title()]
+            }
+            MenuPage::Music => vec!["OPTIONS", "AUDIO", self.page_title()],
+            _ => vec![self.page_title()],
+        };
+        for part in trail {
+            r.push_text(cx, crumb_y, crumb_scale, [0.45, 0.5, 0.6, 0.9], "/");
+            cx += 2.0 * 8.0 * crumb_scale;
+            r.push_text(cx, crumb_y, crumb_scale, [0.85, 0.88, 0.94, 1.0], part);
+            cx += (part.len() as f32 + 1.0) * 8.0 * crumb_scale;
         }
-        // 5) **Top / bottom accent lines** — fines lignes horizontales
-        //    qui ancrent le titre et le footer.
-        r.push_rect(accent_w, fb_h * 0.075, fb_w - accent_w * 2.0, 2.0,
-                    [1.0, 0.55, 0.15, 0.75]);
-        r.push_rect(accent_w, fb_h * 0.075 + 5.0, fb_w - accent_w * 2.0, 1.0,
-                    [1.0, 0.85, 0.30, 0.30]);
-        r.push_rect(accent_w, fb_h - 76.0, fb_w - accent_w * 2.0, 2.0,
-                    [1.0, 0.55, 0.15, 0.75]);
-        r.push_rect(accent_w, fb_h - 81.0, fb_w - accent_w * 2.0, 1.0,
-                    [1.0, 0.85, 0.30, 0.30]);
-        // 6) **Coins cyan-blanc 4 corners** — petits L marqueurs façon
-        //    UI gaming moderne (Apex / Cyberpunk).
-        let corner_len = 24.0_f32;
-        let corner_thick = 2.0_f32;
-        let cornsr_col = [0.50, 0.85, 1.00, 0.85];
-        // Top-left
-        r.push_rect(accent_w + 4.0, accent_w + 4.0, corner_len, corner_thick, cornsr_col);
-        r.push_rect(accent_w + 4.0, accent_w + 4.0, corner_thick, corner_len, cornsr_col);
-        // Top-right
-        r.push_rect(fb_w - accent_w - 4.0 - corner_len, accent_w + 4.0, corner_len, corner_thick, cornsr_col);
-        r.push_rect(fb_w - accent_w - 4.0 - corner_thick, accent_w + 4.0, corner_thick, corner_len, cornsr_col);
-        // Bottom-left
-        r.push_rect(accent_w + 4.0, fb_h - accent_w - 4.0 - corner_thick, corner_len, corner_thick, cornsr_col);
-        r.push_rect(accent_w + 4.0, fb_h - accent_w - 4.0 - corner_len, corner_thick, corner_len, cornsr_col);
-        // Bottom-right
-        r.push_rect(fb_w - accent_w - 4.0 - corner_len, fb_h - accent_w - 4.0 - corner_thick, corner_len, corner_thick, cornsr_col);
-        r.push_rect(fb_w - accent_w - 4.0 - corner_thick, fb_h - accent_w - 4.0 - corner_len, corner_thick, corner_len, cornsr_col);
-        let _ = vignette_steps;
+        let version = "v0.10";
+        let vx = x0 + frame_w - version.len() as f32 * 8.0 * crumb_scale;
+        r.push_text(vx, crumb_y, crumb_scale, [0.45, 0.5, 0.6, 0.9], version);
 
         // ─────────── Titre / logo ───────────
-        match self.page {
-            MenuPage::Root => {
-                // Logo centré dans le tiers supérieur.
-                let cx = fb_w * 0.5;
-                let cy = fb_h * 0.14;
-                let target_name_frac = 0.40;
-                let text_scale = (fb_w * target_name_frac) / (8.0 * 8.0 * "Q3 RUST".len() as f32);
-                let scale = (text_scale / 8.0).clamp(2.0, 10.0);
-                crate::logo::draw(r, cx, cy, scale);
-                // Sous-titre tagline sous le logo.
-                let tag = "ARENA · RUST EDITION";
-                let tag_scale = 2.0;
-                let tag_px = tag_scale * 8.0 * tag.len() as f32;
-                let tag_x = (fb_w - tag_px) * 0.5;
-                let tag_y = cy + scale * 8.0 + 28.0;
-                r.push_text(tag_x, tag_y, tag_scale, [0.55, 0.62, 0.75, 0.85], tag);
-            }
-            _ => {
-                let title = match self.page {
-                    MenuPage::Play => "SELECT MAP",
-                    MenuPage::Options => "OPTIONS",
-                    MenuPage::Gameplay => "GAMEPLAY",
-                    MenuPage::Video => "VIDEO",
-                    MenuPage::Audio => "AUDIO",
-                    MenuPage::Music => "MUSIC PLAYER",
-                    MenuPage::MapDownloader => "MAP DOWNLOADER",
-                    MenuPage::Root => unreachable!(),
-                };
-                let title_px = Self::TITLE_SCALE * 8.0 * title.len() as f32;
-                let title_x = (fb_w - title_px) * 0.5;
-                let title_y = fb_h * 0.13;
-                // **Drop shadow** profond pour la profondeur (offset 4px)
-                r.push_text(
-                    title_x + 4.0,
-                    title_y + 4.0,
-                    Self::TITLE_SCALE,
-                    [0.0, 0.0, 0.0, 0.85],
-                    title,
-                );
-                // **Chromatic ghost** — RGB split moderne (CRT / sci-fi).
-                // Cyan offset gauche-haut + rouge offset droite-bas → la
-                // couleur principale orange est lisible au centre, les
-                // ghosts donnent un edge flashy "neon".
-                r.push_text(
-                    title_x - 2.0,
-                    title_y - 1.0,
-                    Self::TITLE_SCALE,
-                    [0.30, 0.85, 1.0, 0.55],
-                    title,
-                );
-                r.push_text(
-                    title_x + 2.0,
-                    title_y + 1.0,
-                    Self::TITLE_SCALE,
-                    [1.0, 0.20, 0.30, 0.55],
-                    title,
-                );
-                // **Texte principal** orange par-dessus
-                r.push_text(
-                    title_x,
-                    title_y,
-                    Self::TITLE_SCALE,
-                    crate::logo::palette::ORANGE,
-                    title,
-                );
-                // **Underline composite** — barre épaisse + halo + 2 dots latéraux
-                let ul_w = title_px * 0.65;
-                let ul_x = (fb_w - ul_w) * 0.5;
-                let ul_y = title_y + Self::TITLE_SCALE * 8.0 + 14.0;
-                // Halo (alpha bas, hauteur double)
-                r.push_rect(ul_x - 4.0, ul_y - 1.0, ul_w + 8.0, 6.0, [1.0, 0.40, 0.10, 0.25]);
-                // Barre principale
-                r.push_rect(ul_x, ul_y, ul_w, 3.0, [1.0, 0.55, 0.15, 0.95]);
-                // Highlight interne plus clair
-                r.push_rect(ul_x, ul_y, ul_w, 1.0, [1.0, 0.85, 0.40, 0.85]);
-                // Dots latéraux (terminaisons décoratives)
-                r.push_rect(ul_x - 12.0, ul_y, 4.0, 3.0, [1.0, 0.70, 0.20, 0.85]);
-                r.push_rect(ul_x + ul_w + 8.0, ul_y, 4.0, 3.0, [1.0, 0.70, 0.20, 0.85]);
-            }
+        if self.page == MenuPage::Root {
+            // (À l'échelle 1 le logo fait environ 525 px de large.)
+            crate::logo::draw(r, x0 + col_w * 0.5, fb_h * 0.17, 1.2 * ui);
+        } else {
+            let title = self.page_title();
+            let scale = Self::TITLE_SCALE * ui;
+            let ty = fb_h * 0.155;
+            r.push_text(x0 + 4.0, ty + 4.0, scale, [0.0, 0.0, 0.0, 0.8], title);
+            r.push_text(x0, ty, scale, [1.0, 0.97, 0.9, 1.0], title);
+            r.push_rect(x0, ty + scale * 8.0 + 12.0 * ui, 96.0 * ui, 4.0 * ui, orange);
         }
-
-        // ─────────── Panel central derrière les items ───────────
-        // Card glassy (anthracite + bordure orange fine en haut/bas)
-        // qui sert de fond cohérent aux options.
-        let panel_w = (fb_w * 0.55).max(360.0);
-        let panel_x = (fb_w - panel_w) * 0.5;
-        // Calé verticalement entre le titre et le footer.
-        let panel_y = fb_h * 0.28;
-        let panel_h = fb_h - panel_y - 90.0;
-        // 1) ombre portée (rect noir 50% offset 6px)
-        r.push_rect(
-            panel_x + 6.0,
-            panel_y + 6.0,
-            panel_w,
-            panel_h,
-            [0.0, 0.0, 0.0, 0.45],
-        );
-        // 2) corps anthracite semi-opaque (effet « glass »)
-        r.push_rect(panel_x, panel_y, panel_w, panel_h, [0.08, 0.10, 0.14, 0.78]);
-        // 3) liseré orange en haut + bas pour le « cadre »
-        r.push_rect(panel_x, panel_y, panel_w, 2.0, [1.0, 0.50, 0.12, 0.85]);
-        r.push_rect(
-            panel_x,
-            panel_y + panel_h - 2.0,
-            panel_w,
-            2.0,
-            [1.0, 0.50, 0.12, 0.85],
-        );
-        // 4) liseré clair latéral discret (profondeur)
-        r.push_rect(panel_x, panel_y, 1.0, panel_h, [1.0, 1.0, 1.0, 0.08]);
-        r.push_rect(
-            panel_x + panel_w - 1.0,
-            panel_y,
-            1.0,
-            panel_h,
-            [1.0, 1.0, 1.0, 0.04],
-        );
 
         // ─────────── Items ───────────
         let rects = self.layout(fb_w, fb_h);
-        let labels = self.labels(cvars);
-        for (i, (rect, label)) in rects.iter().zip(labels.iter()).enumerate() {
+        let entries = self.entries(cvars);
+        let list = self.is_list_page();
+        let scale = if list { 2.0 * ui } else { 2.4 * ui };
+        let glyph = 8.0 * scale;
+        // (La sélection respire : pulsation lente de la barre latérale.)
+        let pulse = 0.75 + 0.25 * (self.time * 4.0).sin();
+        for (i, (rect, (label, value))) in rects.iter().zip(entries.iter()).enumerate() {
             if rect.w <= 0.0 {
                 continue; // item hors-écran (scroll)
             }
-            let is_selected = i == self.selected;
-            let is_hover = rect.contains(self.mouse.0, self.mouse.1);
-
-            // Card de l'item — 3 layers pour un look « lifted » :
-            //   * ombre portée (offset 2px) pour les non-sélectionnés
-            //   * fond gradient haut-bas
-            //   * bordure 1px claire en haut, sombre en bas
-            // Sélectionné : layer orange saturé qui prend toute la card.
-            if is_selected {
-                // **SÉLECTIONNÉ — look "card lifted" moderne** :
-                // 1. Glow externe large + diffus
-                r.push_rect(rect.x - 6.0, rect.y - 4.0, rect.w + 12.0, rect.h + 8.0,
-                            [1.0, 0.45, 0.10, 0.10]);
-                r.push_rect(rect.x - 3.0, rect.y - 2.0, rect.w + 6.0, rect.h + 4.0,
-                            [1.0, 0.55, 0.15, 0.20]);
-                // 2. Corps gradient horizontal : plus chaud à gauche → fade à droite
-                let gradient_steps = 8;
-                for k in 0..gradient_steps {
-                    let t = k as f32 / gradient_steps as f32;
-                    let x0 = rect.x + rect.w * t;
-                    let w_step = rect.w / gradient_steps as f32 + 1.0;
-                    let alpha = 0.45 - t * 0.30; // 0.45 → 0.15
-                    r.push_rect(x0, rect.y, w_step, rect.h, [1.0, 0.40, 0.10, alpha]);
+            let selected = i == self.selected;
+            let hover = rect.contains(self.mouse.0, self.mouse.1);
+            if selected {
+                // Lueur, corps dégradé chaud → transparent, barre latérale.
+                r.push_rect(rect.x - 4.0, rect.y - 3.0, rect.w + 8.0, rect.h + 6.0, [1.0, 0.45, 0.10, 0.10]);
+                r.push_rect(rect.x, rect.y, rect.w, rect.h, [0.02, 0.03, 0.05, 0.6]);
+                let steps = 10;
+                for k in 0..steps {
+                    let t = k as f32 / steps as f32;
+                    let a = 0.42 * (1.0 - t).powf(1.4) + 0.06;
+                    r.push_rect(rect.x + rect.w * t, rect.y, rect.w / steps as f32 + 1.0, rect.h, [1.0, 0.42, 0.10, a]);
                 }
-                // 3. Barre latérale gauche épaisse + highlight interne
-                r.push_rect(rect.x, rect.y, 8.0, rect.h, [1.0, 0.65, 0.20, 1.0]);
-                r.push_rect(rect.x, rect.y, 8.0, 2.0, [1.0, 1.0, 0.70, 0.95]); // top hl
-                r.push_rect(rect.x + 6.0, rect.y, 2.0, rect.h, [1.0, 0.85, 0.40, 0.95]); // edge hl
-                // 4. Bordures haut + bas pour le bevel
-                r.push_rect(rect.x, rect.y, rect.w, 1.0, [1.0, 0.90, 0.55, 0.85]);
-                r.push_rect(rect.x, rect.y + rect.h - 1.0, rect.w, 1.0, [0.40, 0.15, 0.03, 0.85]);
-                // 5. Bordure droite cyan accent (contraste froid)
-                r.push_rect(rect.x + rect.w - 2.0, rect.y, 2.0, rect.h, [0.30, 0.80, 1.0, 0.55]);
-            } else if is_hover {
-                // **HOVER — preview subtil** : panel gris clair + bordure cyan
-                r.push_rect(rect.x, rect.y, rect.w, rect.h, [0.20, 0.30, 0.45, 0.35]);
-                r.push_rect(rect.x, rect.y, 4.0, rect.h, [0.40, 0.85, 1.0, 0.85]);
-                r.push_rect(rect.x, rect.y, rect.w, 1.0, [0.50, 0.85, 1.0, 0.40]);
+                r.push_rect(rect.x, rect.y, 6.0 * ui, rect.h, [1.0, 0.72, 0.25, pulse]);
+                r.push_rect(rect.x, rect.y, rect.w, 1.0, [1.0, 0.9, 0.6, 0.55]);
+            } else if hover {
+                r.push_rect(rect.x, rect.y, rect.w, rect.h, [0.02, 0.03, 0.05, 0.5]);
+                r.push_rect(rect.x, rect.y, rect.w, rect.h, [1.0, 1.0, 1.0, 0.12]);
+                r.push_rect(rect.x, rect.y, 3.0 * ui, rect.h, [1.0, 1.0, 1.0, 0.6]);
             } else {
-                // **IDLE — minimaliste** : juste un voile + 1 barre fine bleu-gris
-                r.push_rect(rect.x, rect.y, rect.w, rect.h, [0.10, 0.13, 0.18, 0.45]);
-                r.push_rect(rect.x, rect.y, 2.0, rect.h, [0.50, 0.60, 0.75, 0.45]);
+                r.push_rect(rect.x, rect.y, rect.w, rect.h, [0.02, 0.03, 0.05, 0.66]);
+                r.push_rect(rect.x, rect.y, 2.0, rect.h, [1.0, 1.0, 1.0, 0.12]);
             }
-
-            // Chevron à gauche pour l'item sélectionné (point-virgule
-            // visuel : on remplace le `▶` Unicode — non rendu par le
-            // bitmap font 8×8 — par une flèche tracée à la main avec
-            // 3 push_rect qui forment un triangle à droite).
-            if is_selected {
-                let cx = rect.x + 16.0;
-                let cy = rect.y + rect.h * 0.5;
-                let s = 4.0;
-                // 3 lignes horizontales décalées pour un triangle pointant >
-                r.push_rect(cx, cy - s, 2.0, 2.0, [1.0, 1.0, 1.0, 0.95]);
-                r.push_rect(cx + 2.0, cy - 2.0, 2.0, 4.0, [1.0, 1.0, 1.0, 0.95]);
-                r.push_rect(cx + 4.0, cy - 1.0, 2.0, 2.0, [1.0, 1.0, 1.0, 0.95]);
-                let _ = s;
-            }
-
-            // Label — ombre portée + texte coloré
-            let color = if is_selected {
-                [1.0, 0.95, 0.65, 1.0]
-            } else if is_hover {
+            let color = if selected {
+                [1.0, 0.97, 0.82, 1.0]
+            } else if hover {
                 [1.0, 1.0, 1.0, 1.0]
             } else {
-                [0.78, 0.82, 0.88, 1.0]
+                [0.76, 0.8, 0.87, 1.0]
             };
-            let tx = rect.x + if is_selected { 30.0 } else { 22.0 };
-            let ty = rect.y + (rect.h - Self::ITEM_SCALE * 8.0) * 0.5;
-            r.push_text(tx + 2.0, ty + 2.0, Self::ITEM_SCALE, [0.0, 0.0, 0.0, 0.55], label);
-            r.push_text(tx, ty, Self::ITEM_SCALE, color, label);
+            let pad = 22.0 * ui + if selected { 8.0 * ui } else { 0.0 };
+            let ty = rect.y + (rect.h - glyph) * 0.5;
+            let room = ((rect.w - pad - 22.0 * ui) / glyph) as usize;
+            let value = truncate_ellipsis(value, room.saturating_sub(4));
+            let label = truncate_ellipsis(label, room.saturating_sub(value.chars().count() + 2).max(4));
+            r.push_text(rect.x + pad + 2.0, ty + 2.0, scale, [0.0, 0.0, 0.0, 0.6], &label);
+            r.push_text(rect.x + pad, ty, scale, color, &label);
+            if !value.is_empty() {
+                let vx = rect.x + rect.w - 18.0 * ui - value.chars().count() as f32 * glyph;
+                let vcolor = if selected { [1.0, 0.78, 0.32, 1.0] } else { [0.55, 0.82, 1.0, 1.0] };
+                r.push_text(vx + 2.0, ty + 2.0, scale, [0.0, 0.0, 0.0, 0.6], &value);
+                r.push_text(vx, ty, scale, vcolor, &value);
+            }
+        }
+        // Liste défilante : position dans la liste.
+        if self.page == MenuPage::Play && self.map_list.len() > Self::PLAY_VISIBLE {
+            let last = (self.play_scroll + Self::PLAY_VISIBLE).min(self.map_list.len());
+            let pos = format!("{}-{} / {}", self.play_scroll + 1, last, self.map_list.len());
+            let py = fb_h - bar_h - 30.0 * ui;
+            r.push_text(x0, py, 1.5 * ui, [0.55, 0.6, 0.7, 0.9], &pos);
+        }
+
+        // ─────────── Panneau d'aide (à droite de la colonne) ───────────
+        let gap = 56.0 * ui;
+        let panel_x = x0 + col_w + gap;
+        let panel_w = (frame_w - col_w - gap).min(620.0 * ui);
+        if panel_w > 260.0 * ui {
+            let text_scale = 1.7 * ui;
+            let max_chars = ((panel_w - 44.0 * ui) / (8.0 * text_scale)) as usize;
+            let heading = entries.get(self.selected).map(|e| e.0.clone()).unwrap_or_default();
+            let heading = truncate_ellipsis(&heading, ((panel_w - 44.0 * ui) / (8.0 * 2.6 * ui)) as usize);
+            let mut lines = Self::wrap(self.describe(), max_chars);
+            if self.page == MenuPage::BattleRoyale || (self.page == MenuPage::Root && self.selected + usize::from(!self.in_game) == 2) {
+                let (name, default) = self.br_bots_cvar();
+                let bots = cvars.get_i32(name).unwrap_or(default);
+                lines.push(String::new());
+                lines.push(format!("DROP ZONE   {}", BR_ZONES[self.br_zone_idx.min(BR_ZONES.len() - 1)].0));
+                lines.push(format!("PLAYERS     {}", bots + 1));
+            }
+            let line_h = 8.0 * text_scale + 9.0 * ui;
+            let panel_y = fb_h * 0.30;
+            let panel_h = 86.0 * ui + lines.len() as f32 * line_h + 22.0 * ui;
+            r.push_rect(panel_x + 5.0, panel_y + 5.0, panel_w, panel_h, [0.0, 0.0, 0.0, 0.35]);
+            r.push_rect(panel_x, panel_y, panel_w, panel_h, [0.03, 0.04, 0.07, 0.86]);
+            r.push_rect(panel_x, panel_y, panel_w, 3.0 * ui, orange);
+            r.push_rect(panel_x, panel_y, 1.0, panel_h, [1.0, 1.0, 1.0, 0.10]);
+            r.push_text(panel_x + 22.0 * ui, panel_y + 24.0 * ui, 2.6 * ui, [1.0, 0.97, 0.9, 1.0], &heading);
+            r.push_rect(panel_x + 22.0 * ui, panel_y + 62.0 * ui, 48.0 * ui, 2.0 * ui, [1.0, 1.0, 1.0, 0.35]);
+            for (k, line) in lines.iter().enumerate() {
+                let ly = panel_y + 86.0 * ui + k as f32 * line_h;
+                r.push_text(panel_x + 22.0 * ui, ly, text_scale, [0.74, 0.79, 0.87, 1.0], line);
+            }
         }
 
         // ─────────── Map downloader : ligne de statut ───────────
-        // Bandeau en bas du panel (progression %, erreur, "installee").
         // Vert = succès, rouge = erreur, cyan = en cours.
         if self.page == MenuPage::MapDownloader && !self.mapdl_status.is_empty() {
-            let scale = 2.0;
+            let scale = 1.8 * ui;
             let text = truncate_ellipsis(&self.mapdl_status, 64);
-            let tw = text.len() as f32 * 8.0 * scale;
-            let sx = (fb_w - tw) * 0.5;
-            let sy = panel_y + panel_h - 8.0 * scale - 18.0;
+            let sy = fb_h - bar_h - 44.0 * ui;
             let lc = self.mapdl_status.to_ascii_lowercase();
             let col = if lc.contains("erreur") || lc.contains("inconnu") {
                 [1.0, 0.35, 0.30, 1.0]
@@ -1002,182 +1028,150 @@ impl Menu {
             } else {
                 [0.40, 0.85, 1.0, 1.0]
             };
-            r.push_rect(sx - 14.0, sy - 8.0, tw + 28.0, 8.0 * scale + 16.0, [0.0, 0.0, 0.0, 0.55]);
-            r.push_text(sx + 2.0, sy + 2.0, scale, [0.0, 0.0, 0.0, 0.6], &text);
-            r.push_text(sx, sy, scale, col, &text);
+            let tw = text.chars().count() as f32 * 8.0 * scale;
+            r.push_rect(x0 - 10.0, sy - 8.0, tw + 20.0, 8.0 * scale + 16.0, [0.0, 0.0, 0.0, 0.6]);
+            r.push_text(x0, sy, scale, col, &text);
         }
 
-        // ─────────── Footer hint ───────────
-        let hint = match self.page {
-            MenuPage::Root => "UP/DOWN  SELECT      ENTER  CONFIRM      ESC  BACK/QUIT",
-            MenuPage::Play => {
-                "UP/DOWN  SELECT      ENTER  LOAD      WHEEL  SCROLL      ESC  BACK"
-            }
-            MenuPage::Options => "UP/DOWN  SELECT      ENTER  OPEN      ESC  BACK",
-            MenuPage::Gameplay | MenuPage::Audio => {
-                "LEFT/RIGHT  ADJUST      ENTER  TOGGLE      ESC  BACK"
-            }
-            MenuPage::Music => {
-                "UP/DOWN  SELECT TRACK      ENTER  PLAY      ESC  BACK"
-            }
-            MenuPage::Video => {
-                "LEFT/RIGHT  CHANGE      ENTER  APPLY/TOGGLE      ESC  BACK"
-            }
-            MenuPage::MapDownloader => {
-                "UP/DOWN  SELECT MAP      ENTER  DOWNLOAD      ESC  BACK"
-            }
+        // ─────────── Rappel des touches ───────────
+        let hints: &[(&str, &str)] = match self.page {
+            MenuPage::Root | MenuPage::Options => &[("UP/DOWN", "SELECT"), ("ENTER", "OPEN"), ("ESC", "BACK")],
+            MenuPage::Play => &[("UP/DOWN", "SELECT"), ("ENTER", "LOAD"), ("WHEEL", "SCROLL"), ("ESC", "BACK")],
+            MenuPage::Music => &[("UP/DOWN", "SELECT"), ("ENTER", "PLAY"), ("ESC", "BACK")],
+            MenuPage::MapDownloader => &[("UP/DOWN", "SELECT"), ("ENTER", "DOWNLOAD"), ("ESC", "BACK")],
+            _ => &[("UP/DOWN", "SELECT"), ("LEFT/RIGHT", "CHANGE"), ("ENTER", "CONFIRM"), ("ESC", "BACK")],
         };
-        let hint_scale = 1.5;
-        let hint_px = hint_scale * 8.0 * hint.len() as f32;
-        let hint_x = (fb_w - hint_px) * 0.5;
-        let hint_y = fb_h - 50.0;
-        // Pilule de fond
-        let pill_pad = 14.0;
-        let pill_x = hint_x - pill_pad;
-        let pill_y = hint_y - 6.0;
-        let pill_w = hint_px + pill_pad * 2.0;
-        let pill_h = hint_scale * 8.0 + 12.0;
-        r.push_rect(pill_x, pill_y, pill_w, pill_h, [0.05, 0.06, 0.10, 0.65]);
-        r.push_rect(pill_x, pill_y, pill_w, 1.0, [1.0, 0.50, 0.12, 0.4]);
-        r.push_text(hint_x, hint_y, hint_scale, [0.7, 0.78, 0.88, 0.95], hint);
-
-        // Version stamp en bas-droite (discret, mais utile pour debug)
-        let version = "Q3 RUST  v0.9";
-        let v_scale = 1.0;
-        let v_px = v_scale * 8.0 * version.len() as f32;
-        let v_x = fb_w - v_px - 16.0;
-        let v_y = fb_h - 18.0;
-        r.push_text(v_x, v_y, v_scale, [0.4, 0.45, 0.55, 0.7], version);
+        let hint_scale = 1.5 * ui;
+        let hg = 8.0 * hint_scale;
+        let hy = fb_h - bar_h + (bar_h - hg) * 0.5;
+        let mut hx = x0;
+        for (key, what) in hints {
+            let kw = key.len() as f32 * hg + 14.0 * ui;
+            r.push_rect(hx, hy - 6.0 * ui, kw, hg + 12.0 * ui, [1.0, 1.0, 1.0, 0.12]);
+            r.push_rect(hx, hy + hg + 5.0 * ui, kw, 1.0, [orange[0], orange[1], orange[2], 0.8]);
+            r.push_text(hx + 7.0 * ui, hy, hint_scale, [1.0, 1.0, 1.0, 0.95], key);
+            hx += kw + 10.0 * ui;
+            r.push_text(hx, hy, hint_scale, [0.62, 0.68, 0.78, 0.95], what);
+            hx += what.len() as f32 * hg + 34.0 * ui;
+        }
     }
 
-    /// Retourne les labels affichés pour la page courante, dans le même
-    /// ordre que `layout`.
-    fn labels(&self, cvars: &CvarRegistry) -> Vec<String> {
+    /// Items de la page courante, dans le même ordre que `layout` :
+    /// libellé et valeur (alignée à droite ; vide s'il n'y en a pas).
+    fn entries(&self, cvars: &CvarRegistry) -> Vec<(String, String)> {
+        let item = |label: &str, value: String| (label.to_string(), value);
+        let plain = |label: &str| (label.to_string(), String::new());
+        let on_off = |b: bool| if b { "ON".to_string() } else { "OFF".to_string() };
         match self.page {
             MenuPage::Root => {
-                let mut v: Vec<String> = Vec::with_capacity(4);
+                let mut v = Vec::with_capacity(6);
                 if self.in_game {
-                    v.push("RESUME".into());
+                    v.push(plain("RESUME"));
                 }
-                v.push("PLAY".into());
-                v.push("OPTIONS".into());
-                v.push("QUIT".into());
+                v.push(plain("ARENA"));
+                v.push(plain("BATTLE ROYALE"));
+                v.push(plain("TRAILER"));
+                v.push(plain("OPTIONS"));
+                v.push(plain("QUIT"));
                 v
             }
             MenuPage::Play => {
-                let mut v: Vec<String> = Vec::with_capacity(self.map_list.len() + 1);
-                v.push("< BACK".into());
+                let mut v = Vec::with_capacity(self.map_list.len() + 1);
+                v.push(plain("< BACK"));
                 for m in &self.map_list {
-                    // Affiche le basename sans `maps/` ni `.bsp` pour un
-                    // visuel plus propre. On garde le path complet dans
-                    // `map_list` pour le load.
-                    let short = m
-                        .strip_prefix("maps/")
-                        .unwrap_or(m)
-                        .strip_suffix(".bsp")
-                        .unwrap_or(m);
-                    v.push(short.to_string());
+                    // Nom court : sans `maps/` ni `.bsp` (le chemin
+                    // complet reste dans `map_list` pour le chargement).
+                    let short = m.strip_prefix("maps/").unwrap_or(m).strip_suffix(".bsp").unwrap_or(m);
+                    v.push(plain(short));
                 }
                 v
             }
-            MenuPage::Options => {
-                vec![
-                    "< BACK".into(),
-                    "GAMEPLAY        >".into(),
-                    "VIDEO           >".into(),
-                    "AUDIO           >".into(),
-                    "MAP DOWNLOADER  >".into(),
-                    "EDITOR MODE     >".into(),
-                ]
-            }
+            MenuPage::Options => vec![
+                plain("< BACK"),
+                item("GAMEPLAY", ">".into()),
+                item("VIDEO", ">".into()),
+                item("AUDIO", ">".into()),
+                item("MAP DOWNLOADER", ">".into()),
+                item("EDITOR MODE", ">".into()),
+            ],
             MenuPage::Gameplay => {
                 let sens = cvars.get_f32("sensitivity").unwrap_or(5.0);
                 let fov = cvars.get_f32("cg_fov").unwrap_or(90.0);
                 let inv = cvars.get_f32("m_pitch").unwrap_or(0.022) < 0.0;
                 let smooth = cvars.get_f32("m_smoothing").unwrap_or(0.0);
                 vec![
-                    "< BACK".into(),
-                    format!("SENSITIVITY      < {:>5.2} >", sens),
-                    format!("FIELD OF VIEW    < {:>5.0} >", fov),
-                    format!("INVERT PITCH       {}", if inv { "ON" } else { "OFF" }),
-                    format!("MOUSE SMOOTHING  < {:>4.2} >", smooth),
+                    plain("< BACK"),
+                    item("SENSITIVITY", format!("< {sens:.2} >")),
+                    item("FIELD OF VIEW", format!("< {fov:.0} >")),
+                    item("INVERT PITCH", on_off(inv)),
+                    item("MOUSE SMOOTHING", format!("< {smooth:.2} >")),
                 ]
             }
             MenuPage::Video => {
-                let res = RESOLUTIONS[self.resolution_idx];
+                // (`×` n'existe pas dans la police 8×8 : remplacé par `x`.)
+                let res = RESOLUTIONS[self.resolution_idx].2.replace('×', "x");
                 let bloom = cvars.get_i32("r_bloom").unwrap_or(1) != 0;
                 vec![
-                    "< BACK".into(),
-                    format!("RESOLUTION       < {} >", res.2),
-                    format!("FULLSCREEN         {}", if self.fullscreen { "ON" } else { "OFF" }),
-                    format!("VSYNC              {}", if self.vsync { "ON" } else { "OFF" }),
-                    format!("BLOOM              {}", if bloom { "ON" } else { "OFF" }),
-                    "[ APPLY RESOLUTION ]".into(),
+                    plain("< BACK"),
+                    item("RESOLUTION", format!("< {res} >")),
+                    item("FULLSCREEN", on_off(self.fullscreen)),
+                    item("VSYNC", on_off(self.vsync)),
+                    item("BLOOM", on_off(bloom)),
+                    plain("APPLY RESOLUTION"),
                 ]
             }
             MenuPage::Audio => {
-                let master = cvars.get_f32("s_volume").unwrap_or(0.8);
-                let sfx = cvars.get_f32("s_sfxvolume").unwrap_or(1.0);
-                let music = cvars.get_f32("s_musicvolume").unwrap_or(0.25);
+                let pct = |name: &str, default: f32| {
+                    format!("< {:.0}% >", cvars.get_f32(name).unwrap_or(default) * 100.0)
+                };
                 vec![
-                    "< BACK".into(),
-                    format!("MASTER VOLUME    < {:>5.2} >", master),
-                    format!("SFX VOLUME       < {:>5.2} >", sfx),
-                    format!("MUSIC VOLUME     < {:>5.2} >", music),
-                    "MUSIC PLAYER       >".into(),
+                    plain("< BACK"),
+                    item("MASTER VOLUME", pct("s_volume", 0.8)),
+                    item("SFX VOLUME", pct("s_sfxvolume", 1.0)),
+                    item("MUSIC VOLUME", pct("s_musicvolume", 0.25)),
+                    item("MUSIC PLAYER", ">".into()),
                 ]
             }
             MenuPage::Music => {
-                let mut v: Vec<String> = Vec::with_capacity(2 + self.music_tracks.len().min(12));
-                v.push("< BACK".into());
-                let stop_label = if self.music_now_playing.is_some() {
-                    "[ STOP MUSIC ]"
-                } else {
-                    "[ STOP MUSIC ]   (silence)"
-                };
-                v.push(stop_label.into());
+                let mut v = Vec::with_capacity(2 + self.music_tracks.len().min(12));
+                v.push(plain("< BACK"));
+                let playing = self.music_now_playing.is_some();
+                v.push(item("STOP MUSIC", if playing { String::new() } else { "SILENT".into() }));
                 let cap = self.music_tracks.len().min(12);
                 let scroll_end = (self.music_scroll + cap).min(self.music_tracks.len());
-                for i in self.music_scroll..scroll_end {
-                    let p = &self.music_tracks[i];
-                    let short = p
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("?");
-                    let truncated = truncate_ellipsis(short, 40);
-                    let now_playing = self
-                        .music_now_playing
-                        .as_ref()
-                        .map(|np| np == p)
-                        .unwrap_or(false);
-                    if now_playing {
-                        v.push(format!("> {} <", truncated));
-                    } else {
-                        v.push(format!("  {}", truncated));
-                    }
+                for p in &self.music_tracks[self.music_scroll.min(scroll_end)..scroll_end] {
+                    let short = p.file_name().and_then(|s| s.to_str()).unwrap_or("?");
+                    let now = self.music_now_playing.as_ref().is_some_and(|np| np == p);
+                    v.push(item(short, if now { "PLAYING".into() } else { String::new() }));
                 }
                 if self.music_tracks.is_empty() {
-                    v.push("(no music files found)".into());
-                    v.push("place .ogg/.wav in ~/Music or assets/music".into());
+                    v.push(plain("(no music files found)"));
+                    v.push(plain("put .ogg/.wav in assets/music"));
                 }
                 v
             }
             MenuPage::MapDownloader => {
-                let mut v: Vec<String> = Vec::with_capacity(2 + self.mapdl_catalog.len().min(12));
-                v.push("< BACK".into());
-                let cap = self.mapdl_catalog.len().min(12);
-                for i in 0..cap {
-                    let (_, label) = &self.mapdl_catalog[i];
-                    let truncated = truncate_ellipsis(label, 50);
-                    v.push(format!("  {}", truncated));
+                let mut v = Vec::with_capacity(2 + self.mapdl_catalog.len().min(12));
+                v.push(plain("< BACK"));
+                for (_, label) in self.mapdl_catalog.iter().take(12) {
+                    v.push(plain(label));
                 }
                 if self.mapdl_catalog.is_empty() {
-                    v.push("(catalog empty — see map_dl::default_catalog)".into());
+                    v.push(plain("(catalog empty)"));
                 }
-                // Le statut du job n'est PAS un item : il est dessiné
-                // sous le panel dans `draw` (avant, il était poussé ici
-                // au-delà de `item_count()` et donc jamais affiché).
                 v
+            }
+            MenuPage::BattleRoyale => {
+                let zone = BR_ZONES[self.br_zone_idx.min(BR_ZONES.len() - 1)].0;
+                let (name, default) = self.br_bots_cvar();
+                let bots = cvars.get_i32(name).unwrap_or(default);
+                vec![
+                    plain("< BACK"),
+                    item("DROP ZONE", format!("< {zone} >")),
+                    item("BOTS", format!("< {bots} >")),
+                    plain("START MATCH"),
+                    plain("FREE ROAM"),
+                ]
             }
         }
     }
@@ -1200,14 +1194,16 @@ mod tests {
 
     #[test]
     fn root_without_game_has_play_options_quit() {
-        let (menu, _) = fixture(false, &[]);
-        assert_eq!(menu.item_count(), 3);
+        let (menu, cv) = fixture(false, &[]);
+        assert_eq!(menu.item_count(), 5);
+        assert_eq!(menu.entries(&cv).len(), 5);
     }
 
     #[test]
     fn root_with_game_includes_resume() {
-        let (menu, _) = fixture(true, &[]);
-        assert_eq!(menu.item_count(), 4);
+        let (menu, cv) = fixture(true, &[]);
+        assert_eq!(menu.item_count(), 6);
+        assert_eq!(menu.entries(&cv)[0].0, "RESUME");
     }
 
     #[test]
@@ -1377,6 +1373,73 @@ mod tests {
         menu.page = MenuPage::Options;
         assert_eq!(menu.on_key(KeyCode::Escape, &cv), MenuAction::None);
         assert_eq!(menu.page, MenuPage::Root);
+    }
+
+    #[test]
+    fn battle_royale_page_starts_a_match_or_free_roam() {
+        let (mut menu, cv) = fixture(false, &[]);
+        use q3_common::cvar::CvarFlags;
+        cv.register("br_zone_bots", "11", CvarFlags::ARCHIVE);
+        menu.open_root();
+        // ARENA, puis BATTLE ROYALE.
+        menu.on_key(KeyCode::ArrowDown, &cv);
+        assert_eq!(menu.on_key(KeyCode::Enter, &cv), MenuAction::None);
+        assert_eq!(menu.page, MenuPage::BattleRoyale);
+        assert_eq!(menu.entries(&cv).len(), menu.item_count());
+        // Par défaut : l'île entière, avec son propre nombre de bots.
+        assert_eq!(BR_ZONES[menu.br_zone_idx].1, "island");
+        assert_eq!(menu.br_bots_cvar().0, "br_island_crowd");
+        menu.selected = 1;
+        menu.on_key(KeyCode::ArrowRight, &cv);
+        menu.on_key(KeyCode::ArrowRight, &cv);
+        assert_eq!(BR_ZONES[menu.br_zone_idx].1, "hermitage");
+        // Bots : bornés à 1..=99.
+        menu.selected = 2;
+        menu.on_key(KeyCode::ArrowRight, &cv);
+        assert_eq!(cv.get_i32("br_zone_bots"), Some(12));
+        for _ in 0..200 {
+            menu.on_key(KeyCode::ArrowRight, &cv);
+        }
+        assert_eq!(cv.get_i32("br_zone_bots"), Some(99));
+        menu.selected = 3;
+        let act = menu.on_key(KeyCode::Enter, &cv);
+        assert_eq!(act, MenuAction::StartBattleRoyale(Some("hermitage".into())));
+        assert!(!menu.open);
+        menu.open = true;
+        menu.selected = 4;
+        assert_eq!(menu.on_key(KeyCode::Enter, &cv), MenuAction::StartBattleRoyale(None));
+    }
+
+    #[test]
+    fn root_offers_the_trailer_and_every_page_lays_out_its_items() {
+        let (mut menu, cv) = fixture(false, &["maps/a.bsp"]);
+        menu.open_root();
+        menu.selected = 2;
+        assert_eq!(menu.on_key(KeyCode::Enter, &cv), MenuAction::PlayTrailer);
+        for page in [
+            MenuPage::Root,
+            MenuPage::Play,
+            MenuPage::Options,
+            MenuPage::Gameplay,
+            MenuPage::Video,
+            MenuPage::Audio,
+            MenuPage::MapDownloader,
+            MenuPage::BattleRoyale,
+        ] {
+            menu.page = page;
+            for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0), (3840.0, 1080.0)] {
+                let rects = menu.layout(w, h);
+                assert_eq!(rects.len(), menu.item_count(), "{page:?}");
+                assert!(menu.entries(&cv).len() >= rects.len(), "{page:?}");
+                // Tout tient à l'écran, sans chevauchement.
+                for pair in rects.windows(2) {
+                    assert!(pair[1].y >= pair[0].y + pair[0].h, "{page:?} {w}x{h}");
+                }
+                let last = rects.last().unwrap();
+                assert!(last.x >= 0.0 && last.x + last.w <= w && last.y + last.h < h - 60.0, "{page:?} {w}x{h}");
+            }
+        }
+        assert_eq!(Menu::wrap("one two three four", 9), vec!["one two", "three", "four"]);
     }
 
     #[test]

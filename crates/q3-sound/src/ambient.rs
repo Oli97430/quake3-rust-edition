@@ -25,6 +25,8 @@ pub enum Ambient {
     Plane,
     /// Réacteur de jetpack : rugissement continu.
     Jet,
+    /// Moteur du buggy : monocylindre qui pétarade.
+    Buggy,
 }
 
 impl Ambient {
@@ -32,7 +34,7 @@ impl Ambient {
         [Ambient::Surf, Ambient::Wind, Ambient::Rain, Ambient::River, Ambient::Birds, Ambient::Crickets];
 
     /// Moteurs (hors [`Ambient::ALL`] : pilotés à part par le jeu).
-    pub const ENGINES: [Ambient; 2] = [Ambient::Plane, Ambient::Jet];
+    pub const ENGINES: [Ambient; 3] = [Ambient::Plane, Ambient::Jet, Ambient::Buggy];
 
     /// Nom sous lequel la boucle est enregistrée dans le cache de sons.
     pub fn name(self) -> &'static str {
@@ -45,6 +47,7 @@ impl Ambient {
             Ambient::Crickets => "ambient/crickets",
             Ambient::Plane => "ambient/plane",
             Ambient::Jet => "ambient/jet",
+            Ambient::Buggy => "ambient/buggy",
         }
     }
 
@@ -59,6 +62,7 @@ impl Ambient {
             Ambient::Crickets => 6.0,
             Ambient::Plane => 4.0,
             Ambient::Jet => 3.0,
+            Ambient::Buggy => 2.0,
         }
     }
 }
@@ -188,6 +192,23 @@ fn raw(kind: Ambient, n: usize) -> Vec<f32> {
                 *o = v + rng.next() * 0.25 * chop;
             }
         }
+        Ambient::Buggy => {
+            // Monocylindre : une explosion sèche par tour (46 Hz), riche
+            // en harmoniques, plus le cliquetis de la mécanique.
+            let cycle = |hz: f32| (hz * total).round() / total;
+            let f = cycle(46.0);
+            for (i, o) in out.iter_mut().enumerate() {
+                let t = i as f32 / RATE as f32;
+                let turn = (f * t).fract();
+                // Coup de piston : attaque franche, extinction rapide.
+                let pop = (-turn * 9.0).exp();
+                let mut v = 0.0;
+                for (k, gain) in [(1.0_f32, 1.0_f32), (2.0, 0.7), (3.0, 0.5), (5.0, 0.3), (7.0, 0.18)] {
+                    v += gain * (tau * f * k * t).sin();
+                }
+                *o = v * (0.35 + pop) + rng.next() * 0.3 * pop;
+            }
+        }
         Ambient::Jet => {
             // Rugissement : grondement grave + souffle large + crépitement.
             let (mut rumble, mut low, mut high, mut wobble) =
@@ -224,7 +245,7 @@ fn raw(kind: Ambient, n: usize) -> Vec<f32> {
 /// Boucle de l'ambiance, normalisée, raccordée sans clic.
 pub fn samples(kind: Ambient) -> Vec<f32> {
     let n = (kind.seconds() * RATE as f32) as usize;
-    let periodic = matches!(kind, Ambient::Birds | Ambient::Crickets | Ambient::Plane);
+    let periodic = matches!(kind, Ambient::Birds | Ambient::Crickets | Ambient::Plane | Ambient::Buggy);
     let mut out = if periodic {
         raw(kind, n)
     } else {

@@ -17,3 +17,7 @@ Cargo.lock.bak
 
 # q3config user (résolution / sensibilité / cvars perso)
 /q3config.cfg
+
+# Cinématiques (volumineuses — régénérées avec tools/make_trailer.sh)
+/assets/video/*.mjpeg
+/assets/video/*.ogg

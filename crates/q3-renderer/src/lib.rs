@@ -37,6 +37,7 @@ pub mod scenery;
 pub mod sky;
 pub mod terrain;
 pub mod text;
+pub mod video;
 
 use bytemuck::{Pod, Zeroable};
 use q3_bsp::Bsp;
@@ -290,6 +291,9 @@ pub struct Renderer {
     flare: FlareRenderer,
 
     text: TextRenderer,
+    video: video::VideoLayer,
+    /// Image de la carte plein écran (relief ombré).
+    map_image: video::VideoLayer,
 
     window: Arc<Window>,
     clear_color: wgpu::Color,
@@ -898,6 +902,8 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         // sur le format surface (LDR sRGB) car le HUD est dessiné
         // APRÈS le tonemap, directement sur la swapchain.
         let text = TextRenderer::new(device.clone(), queue.clone(), format);
+        let video = video::VideoLayer::new(device.clone(), queue.clone(), format);
+        let map_image = video::VideoLayer::new(device.clone(), queue.clone(), format);
         let sky = SkyRenderer::new(device.clone(), &camera_bgl, SCENE_HDR_FORMAT);
         let beam = BeamRenderer::new(device.clone(), queue.clone(), &camera_bgl, SCENE_HDR_FORMAT);
         let decal = DecalRenderer::new(device.clone(), queue.clone(), &camera_bgl, SCENE_HDR_FORMAT);
@@ -983,6 +989,8 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
             rain,
             flare,
             text,
+            video,
+            map_image,
             window,
             clear_color: wgpu::Color {
                 r: 0.05,
@@ -1226,6 +1234,7 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
         let params = self.terrain_gpu.as_ref().map(|tg| tg.params()).unwrap_or_default();
         self.scenery_gpu = Some(scenery::SceneryGpu::new(
             &self.device,
+            &self.queue,
             &self.camera_bgl,
             kinds,
             instances,
@@ -1440,6 +1449,8 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     pub fn begin_frame(&mut self) {
         let (w, h) = (self.surface_config.width, self.surface_config.height);
         self.text.begin_frame(w, h);
+        self.video.begin_frame();
+        self.map_image.begin_frame();
         if let Some(md3) = self.md3.as_mut() {
             md3.begin_frame();
         }
@@ -1636,6 +1647,37 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
     /// `scale=1.0` = 8×8 natif ; `scale=2.0` = 16×16 px, etc.
     pub fn push_text(&mut self, x: f32, y: f32, scale: f32, color: [f32; 4], text: &str) {
         self.text.push_text(x, y, scale, color, text);
+    }
+
+    /// Fournit une trame vidéo RGBA (fond de menu, cinématique).
+    pub fn set_video_frame(&mut self, w: u32, h: u32, rgba: &[u8]) {
+        self.video.set_frame(w, h, rgba);
+    }
+
+    /// Affiche la dernière trame vidéo sous le HUD pour cette frame.
+    pub fn show_video(&mut self, fit: video::VideoFit, brightness: f32) {
+        self.video.show(fit, brightness);
+    }
+
+    /// Remplace l'image de la carte plein écran (RGBA).
+    pub fn set_map_image(&mut self, w: u32, h: u32, rgba: &[u8]) {
+        self.map_image.set_frame(w, h, rgba);
+    }
+
+    /// Affiche la carte dans le rectangle écran donné (pixels), sous le
+    /// HUD, par-dessus un voile noir d'opacité `veil` sur le jeu.
+    pub fn show_map_image(&mut self, x: f32, y: f32, w: f32, h: f32, veil: f32) {
+        self.map_image.show_over(video::VideoFit::Rect { x, y, w, h }, 1.0, veil);
+    }
+
+    /// Efface le HUD déjà émis pour cette frame (cinématique plein écran).
+    pub fn clear_hud(&mut self) {
+        self.text.clear();
+    }
+
+    /// Une trame vidéo a-t-elle déjà été fournie ?
+    pub fn has_video_frame(&self) -> bool {
+        self.video.has_frame()
     }
 
     /// Émet un rectangle plein de couleur `color` (RGBA).
@@ -1996,10 +2038,13 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.set_bind_group(2, &self.shadow_bind_group, &[]);
                 pass.set_bind_group(3, &self.ssr_bind_group, &[]);
-                tg.draw(&mut pass);
+                // Décor d'abord : arbres et herbe couvrent une grande part
+                // de l'écran, et le sol qu'ils cachent n'a alors plus à
+                // être calculé (son shader est le plus lourd de la frame).
                 if let Some(sc) = self.scenery_gpu.as_ref() {
                     sc.draw(&mut pass);
                 }
+                tg.draw(&mut pass);
             }
 
             // **Drones GLB** — dessinés séquentiellement avec un seul
@@ -2338,6 +2383,8 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
+            self.video.draw(&mut hud_pass, self.surface_config.width, self.surface_config.height);
+            self.map_image.draw(&mut hud_pass, self.surface_config.width, self.surface_config.height);
             self.text.flush(&mut hud_pass);
         }
 

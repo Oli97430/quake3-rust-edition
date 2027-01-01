@@ -49,6 +49,8 @@ pub struct Controls {
 /// État d'un largage.
 #[derive(Debug, Clone)]
 pub struct Skydive {
+    /// Vitesse de croisière de l'avion (u/s).
+    speed: f32,
     pub stage: Stage,
     /// Trajet de l'avion.
     from: Vec3,
@@ -58,6 +60,20 @@ pub struct Skydive {
     /// La touche de saut était enfoncée au pas précédent (on n'agit que
     /// sur un nouvel appui).
     jump_held: bool,
+    /// L'allumage d'office du réacteur a déjà servi : si on le coupe
+    /// ensuite, c'est à nous de le rallumer à temps.
+    auto_opened: bool,
+    /// Vitesse verticale à l'impact (u/s, positive vers le bas).
+    impact: f32,
+}
+
+/// Vitesse d'impact sans dommage (le freinage normal pose à 230–400 u/s).
+const SAFE_IMPACT: f32 = 520.0;
+
+/// Dégâts d'un atterrissage à `impact` u/s : rien sous [`SAFE_IMPACT`],
+/// 35 en chute libre à plat, mortel en piqué.
+pub fn fall_damage(impact: f32) -> i32 {
+    ((impact - SAFE_IMPACT) / 8.0).max(0.0).round() as i32
 }
 
 impl Skydive {
@@ -68,13 +84,32 @@ impl Skydive {
         let dir = Vec3::new(heading.cos(), heading.sin(), 0.0);
         let mid = Vec3::new(center.x, center.y, altitude);
         Self {
+            speed: PLANE_SPEED,
             stage: Stage::Plane,
             from: mid - dir * radius * 1.15,
             to: mid + dir * radius * 1.15,
             since: 0.0,
             // Un appui en cours au lancement du match ne fait pas sauter.
             jump_held: true,
+            auto_opened: false,
+            impact: 0.0,
         }
+    }
+
+    /// Même largage, avec un avion plus rapide (traversée de l'île entière).
+    pub fn with_speed(mut self, speed: f32) -> Self {
+        self.speed = speed.max(PLANE_SPEED);
+        self
+    }
+
+    /// Trajet de l'avion au-dessus de la zone : (entrée, sortie).
+    pub fn route(&self) -> (Vec3, Vec3) {
+        (self.from, self.to)
+    }
+
+    /// Vitesse verticale au moment de toucher le sol (u/s).
+    pub fn impact_speed(&self) -> f32 {
+        self.impact
     }
 
     /// Position de départ (à bord de l'avion).
@@ -91,8 +126,8 @@ impl Skydive {
     /// poursuit sa route douze secondes après la zone, puis disparaît.
     pub fn plane_at(&self, clock: f32) -> Option<Vec3> {
         let length = (self.to - self.from).length();
-        let travelled = clock.max(0.0) * PLANE_SPEED;
-        (travelled <= length + 12.0 * PLANE_SPEED).then(|| self.from + self.heading() * travelled)
+        let travelled = clock.max(0.0) * self.speed;
+        (travelled <= length + 12.0 * self.speed).then(|| self.from + self.heading() * travelled)
     }
 
     /// Instant (depuis le décollage) où sauter de l'avion pour viser
@@ -100,7 +135,7 @@ impl Skydive {
     pub fn jump_time(&self, target: Vec3) -> f32 {
         let length = (self.to - self.from).length();
         let along = (target - self.from).dot(self.heading()).clamp(0.0, length);
-        (along / PLANE_SPEED - 0.5).max(1.2)
+        (along / self.speed - 0.5).max(1.2)
     }
 
     /// Pilote automatique (bots) : saute à `jump_at`, plane vers
@@ -148,13 +183,13 @@ impl Skydive {
         match self.stage {
             Stage::Plane => {
                 let length = (self.to - self.from).length().max(1.0);
-                let travelled = self.since * PLANE_SPEED;
+                let travelled = self.since * self.speed;
                 *origin = self.from + self.heading() * travelled.min(length);
-                *velocity = self.heading() * PLANE_SPEED;
+                *velocity = self.heading() * self.speed;
                 // Saut au choix (après une seconde de vol), d'office en bout de trajet.
                 if (pressed && self.since > 1.0) || travelled >= length {
                     self.enter(Stage::Freefall);
-                    *velocity = self.heading() * PLANE_SPEED * 0.45;
+                    *velocity = self.heading() * PLANE_SPEED * 0.45; // (élan d'un avion normal)
                 }
             }
             Stage::Freefall => {
@@ -171,7 +206,11 @@ impl Skydive {
                 velocity.y += (wish.y - velocity.y) * k;
                 velocity.z += (-fall - velocity.z) * (1.6 * dt).min(1.0);
                 *origin += *velocity * dt;
-                if height <= AUTO_OPEN_HEIGHT || (pressed && self.since > 0.8) {
+                // Allumage d'office une seule fois : qui coupe son réacteur
+                // doit le rallumer lui-même avant le sol.
+                let auto = height <= AUTO_OPEN_HEIGHT && !self.auto_opened;
+                if auto || (pressed && self.since > 0.8) {
+                    self.auto_opened |= auto;
                     self.enter(Stage::Canopy);
                 }
             }
@@ -193,11 +232,17 @@ impl Skydive {
                 // L'ouverture freine sec : c'est la secousse de la voile.
                 velocity.z += (-fall - velocity.z) * (3.5 * dt).min(1.0);
                 *origin += *velocity * dt;
+                // Nouvel appui : on coupe le réacteur et on retombe.
+                if pressed && self.since > 0.5 {
+                    self.auto_opened = true;
+                    self.enter(Stage::Freefall);
+                }
             }
             Stage::Landed => {}
         }
-        if self.stage != Stage::Plane && origin.z <= floor_z {
+        if !matches!(self.stage, Stage::Plane | Stage::Landed) && origin.z <= floor_z {
             origin.z = floor_z;
+            self.impact = (-velocity.z).max(0.0);
             velocity.z = 0.0;
             self.enter(Stage::Landed);
         }
@@ -217,15 +262,19 @@ pub const PROP_HUBS: [[f32; 3]; 2] = [[236.0, 380.0, 96.0], [236.0, -380.0, 96.0
 
 /// Constructeur de pavés colorés (faces doublées : visibles des deux
 /// côtés, donc de l'intérieur comme de l'extérieur de la cabine).
-struct Blocks {
+pub(crate) struct Blocks {
     vertices: Vec<q3_model::glb::GlbVertex>,
     indices: Vec<u32>,
 }
 
 impl Blocks {
+    pub(crate) fn new() -> Self {
+        Self { vertices: Vec::new(), indices: Vec::new() }
+    }
+
     /// Pavé `centre ± demi-tailles`, effilé en X : `taper` est l'échelle
     /// de la section à l'extrémité +X (si > 0) ou −X (si < 0).
-    fn add(&mut self, c: [f32; 3], h: [f32; 3], taper: f32, color: [u8; 4]) {
+    pub(crate) fn add(&mut self, c: [f32; 3], h: [f32; 3], taper: f32, color: [u8; 4]) {
         let corner = |q: [f32; 3]| {
             let k = if (taper > 0.0 && q[0] > 0.0) || (taper < 0.0 && q[0] < 0.0) { taper.abs() } else { 1.0 };
             [c[0] + q[0] * h[0], c[1] + q[1] * h[1] * k, c[2] + q[2] * h[2] * k]
@@ -258,7 +307,7 @@ impl Blocks {
         }
     }
 
-    fn finish(self) -> q3_model::glb::GlbMesh {
+    pub(crate) fn finish(self) -> q3_model::glb::GlbMesh {
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
         for v in &self.vertices {
             for a in 0..3 {
@@ -331,6 +380,54 @@ pub fn plane_mesh() -> q3_model::glb::GlbMesh {
         m.add([90.0, side * 380.0, 96.0], [130.0, 40.0, 38.0], 1.0, floor);
         m.add([226.0, side * 380.0, 96.0], [8.0, 18.0, 18.0], 1.0, dark);
     }
+    m.finish()
+}
+
+/// Demi-longueur et hauteur d'un muret d'abri.
+pub const WALL_HALF: f32 = 80.0;
+pub const WALL_HEIGHT: f32 = 72.0;
+/// Demi-côté et hauteur sous toit d'une cabane.
+pub const HUT_HALF: f32 = 84.0;
+pub const HUT_HEIGHT: f32 = 112.0;
+
+/// Muret de pierre sèche, allongé sur X, posé sur son origine : assez
+/// haut pour s'abriter debout, crête irrégulière.
+pub fn wall_mesh() -> q3_model::glb::GlbMesh {
+    let mut m = Blocks::new();
+    let (stone, dark, moss) = ([128, 124, 116, 255], [92, 90, 86, 255], [96, 118, 70, 255]);
+    m.add([0.0, 0.0, 26.0], [WALL_HALF, 11.0, 34.0], 1.0, stone);
+    // (Le pied s'enfonce de 8 u : pas de jour sous le mur en pente.)
+    for (x, half, top, color) in [(-52.0_f32, 26.0_f32, 12.0_f32, dark), (6.0, 30.0, 6.0, stone), (56.0, 22.0, 12.0, dark)] {
+        m.add([x, 0.0, 60.0 + top * 0.5], [half, 10.0, top * 0.5], 1.0, color);
+    }
+    m.add([-20.0, 0.0, 61.0], [14.0, 11.5, 1.5], 1.0, moss);
+    m.finish()
+}
+
+/// Cabane de planches ouverte vers +X : trois murs, un toit de tôle.
+pub fn hut_mesh() -> q3_model::glb::GlbMesh {
+    let mut m = Blocks::new();
+    let (plank, post, roof) = ([150, 108, 62, 255], [86, 60, 38, 255], [120, 126, 132, 255]);
+    let (h, top) = (HUT_HALF, HUT_HEIGHT);
+    m.add([-h, 0.0, top * 0.5 - 4.0], [5.0, h, top * 0.5 + 4.0], 1.0, plank);
+    for side in [-1.0_f32, 1.0] {
+        m.add([-12.0, side * h, top * 0.5 - 4.0], [h - 12.0, 5.0, top * 0.5 + 4.0], 1.0, plank);
+        m.add([h - 8.0, side * h, top * 0.5 - 4.0], [6.0, 6.0, top * 0.5 + 4.0], 1.0, post);
+    }
+    m.add([0.0, 0.0, top + 4.0], [h + 14.0, h + 14.0, 4.0], 1.0, roof);
+    m.finish()
+}
+
+/// Caisse de butin : coffre en bois cerclé, posé sur son origine.
+pub fn crate_mesh() -> q3_model::glb::GlbMesh {
+    let mut m = Blocks { vertices: Vec::new(), indices: Vec::new() };
+    let (wood, band, lid) = ([156, 112, 62, 255], [52, 54, 60, 255], [176, 130, 74, 255]);
+    m.add([0.0, 0.0, 20.0], [38.0, 26.0, 20.0], 1.0, wood);
+    m.add([0.0, 0.0, 43.0], [40.0, 28.0, 3.0], 1.0, lid);
+    for x in [-26.0_f32, 26.0] {
+        m.add([x, 0.0, 22.0], [4.0, 27.5, 22.5], 1.0, band);
+    }
+    m.add([0.0, -27.5, 30.0], [6.0, 1.5, 5.0], 1.0, [220, 190, 70, 255]);
     m.finish()
 }
 
@@ -418,6 +515,33 @@ mod tests {
         let opened: f32 = opened_at.expect("la voile ne s'est pas ouverte");
         assert!(opened <= AUTO_OPEN_HEIGHT + 20.0 && opened > 1_000.0, "ouverture à {opened}");
         assert!(vz > -330.0, "atterrissage à {vz} u/s");
+    }
+
+    #[test]
+    fn cutting_the_jetpack_too_late_hurts() {
+        let land = |cut_at: Option<f32>| {
+            let mut sky = Skydive::over_zone(Vec3::ZERO, 5000.0, 0.0, 9000.0);
+            let (mut o, mut v) = (sky.start(), Vec3::ZERO);
+            let look = Vec3::X;
+            let mut t = 0.0;
+            // Saut au bout de 2 s, puis descente sans rien toucher.
+            while !sky.landed() && t < 200.0 {
+                let jump = (t > 2.0 && t < 2.1)
+                    || cut_at.is_some_and(|h| sky.stage == Stage::Canopy && o.z < h && sky.since > 0.6);
+                sky.step(Controls { forward: 0.0, side: 0.0, jump, look }, &mut o, &mut v, 0.0, 1.0 / 60.0);
+                // (On relâche la touche un pas sur deux pour refaire un appui.)
+                sky.step(Controls { forward: 0.0, side: 0.0, jump: false, look }, &mut o, &mut v, 0.0, 1.0 / 60.0);
+                t += 2.0 / 60.0;
+            }
+            assert!(sky.landed());
+            fall_damage(sky.impact_speed())
+        };
+        // Freinage tenu jusqu'au sol : indemne.
+        assert_eq!(land(None), 0);
+        // Réacteur coupé à 600 u du sol et jamais rallumé : on se fait mal.
+        let hurt = land(Some(600.0));
+        assert!((5..100).contains(&hurt), "dégâts {hurt}");
+        assert!(fall_damage(1500.0) >= 100);
     }
 
     #[test]
